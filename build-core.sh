@@ -23,7 +23,7 @@ if [ ! -d lc ]; then
              encodings/encoding_utf.c file/file_path.c file/file_path_io.c file/retro_dirent.c \
              streams/file_stream.c streams/file_stream_transforms.c streams/memory_stream.c \
              string/stdstring.c vfs/vfs_implementation.c time/rtime.c lists/string_list.c lists/dir_list.c \
-             memmap/memalign.c features/features_cpu.c; do
+             memmap/memalign.c; do
         cp "lc-src/$f" lc/
     done
     cp lc-src/LICENSE* lc/ 2>/dev/null || true

@@ -11,3 +11,13 @@ __attribute__((weak)) long sysconf(int name) {
         default: return -1;
     }
 }
+
+// Timing helpers from libretro-common's features_cpu.c (which needs RetroArch's headers).
+#include <stdint.h>
+#include <switch.h>
+
+__attribute__((weak)) int64_t cpu_features_get_time_usec(void) {
+    return (int64_t)armTicksToNs(armGetSystemTick()) / 1000;
+}
+
+__attribute__((weak)) uint64_t cpu_features_get_perf_counter(void) { return armGetSystemTick(); }
