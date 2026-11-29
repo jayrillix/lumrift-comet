@@ -25,6 +25,7 @@ if [ ! -d lc ]; then
              string/stdstring.c vfs/vfs_implementation.c time/rtime.c lists/string_list.c lists/dir_list.c \
              memmap/memalign.c; do
         cp "lc-src/$f" lc/
+        cp lc-src/"$(dirname "$f")"/*.h lc/ 2>/dev/null || true  # private headers next to the file
     done
     cp lc-src/LICENSE* lc/ 2>/dev/null || true
     ( cd lc-src && git log -1 --format="libretro/libretro-common %H" ) > lc/SOURCE.txt
