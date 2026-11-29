@@ -6,7 +6,7 @@
 //
 //   comet-<core>.nro "<game path>" [--return "<nro to load on quit>"]
 //
-// Copyright (C) 2026 Jay and the Lumrift Comet contributors.
+// Copyright (C) 2026 Jayrillix and the Lumrift Comet contributors.
 // SPDX-License-Identifier: MIT
 
 #include <SDL2/SDL.h>
