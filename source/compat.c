@@ -21,3 +21,22 @@ __attribute__((weak)) int64_t cpu_features_get_time_usec(void) {
 }
 
 __attribute__((weak)) uint64_t cpu_features_get_perf_counter(void) { return armGetSystemTick(); }
+
+// Anonymous memory maps for cores that ask for them (the Switch has no mmap for homebrew).
+#include <malloc.h>
+#include <string.h>
+#include <sys/types.h>
+
+__attribute__((weak)) void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
+    (void)addr; (void)prot; (void)flags; (void)fd; (void)off;
+    void* p = memalign(0x1000, len);
+    if (!p) return (void*)-1;  // MAP_FAILED
+    memset(p, 0, len);
+    return p;
+}
+
+__attribute__((weak)) int munmap(void* addr, size_t len) {
+    (void)len;
+    free(addr);
+    return 0;
+}

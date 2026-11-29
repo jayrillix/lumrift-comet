@@ -20,7 +20,7 @@ if [ ! -d lc ]; then
     mkdir -p lc lc-include
     cp -r lc-src/include/. lc-include/
     for f in compat/compat_strl.c compat/compat_posix_string.c compat/compat_strcasestr.c compat/fopen_utf8.c \
-             encodings/encoding_utf.c file/file_path.c file/file_path_io.c file/retro_dirent.c \
+             encodings/encoding_utf.c encodings/encoding_crc32.c file/file_path.c file/file_path_io.c file/retro_dirent.c \
              streams/file_stream.c streams/file_stream_transforms.c streams/memory_stream.c \
              string/stdstring.c vfs/vfs_implementation.c time/rtime.c lists/string_list.c lists/dir_list.c \
              memmap/memalign.c; do

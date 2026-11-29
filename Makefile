@@ -27,7 +27,7 @@ CFLAGS   := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) $(INCLUDE) -D__S
             `$(PREFIX)pkg-config --cflags sdl2 SDL2_ttf`
 CXXFLAGS := $(CFLAGS) -std=gnu++17 -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
-CFLAGS   += -D__STDC_CONSTANT_MACROS -DHAVE_STRL -DHAVE_LIBNX
+CFLAGS   += -D__STDC_CONSTANT_MACROS -DHAVE_LIBNX
 # Some cores carry their own copy of a libretro-common file; the first definition wins.
 LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--allow-multiple-definition
 LIBS     := $(CORE_LIB) `$(PREFIX)pkg-config --libs sdl2 SDL2_ttf` -lz -lnx -lstdc++ -lm
