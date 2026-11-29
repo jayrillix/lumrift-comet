@@ -1,0 +1,70 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  comet:
+    name: comet (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: fceumm,           repo: libretro/libretro-fceumm,          dir: . }   # NES
+          - { name: genesis_plus_gx,  repo: libretro/Genesis-Plus-GX,          dir: . }   # Master System, Genesis, Game Gear, Sega CD
+          - { name: picodrive,        repo: libretro/picodrive,                dir: . }   # 32X
+          - { name: pcsx_rearmed,     repo: libretro/pcsx_rearmed,             dir: . }   # PlayStation
+          - { name: mednafen_pce_fast, repo: libretro/beetle-pce-fast-libretro, dir: . }  # PC Engine / TurboGrafx
+          - { name: mednafen_ngp,     repo: libretro/beetle-ngp-libretro,      dir: . }   # Neo Geo Pocket
+          - { name: mednafen_wswan,   repo: libretro/beetle-wswan-libretro,    dir: . }   # WonderSwan
+          - { name: stella2014,       repo: libretro/stella2014-libretro,      dir: . }   # Atari 2600
+    steps:
+      - uses: actions/checkout@v4
+      - name: libretro.h
+        run: curl -fsSL -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
+      - name: Build
+        run: bash build-core.sh "${{ matrix.name }}" "${{ matrix.repo }}" "${{ matrix.dir }}"
+      - name: Core source (GPL)
+        if: success()
+        run: |
+          cd core-src && git archive --format=tar.gz --prefix="${{ matrix.name }}-source/" -o "../comet-${{ matrix.name }}-core-source.tar.gz" HEAD
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: comet-${{ matrix.name }}
+          path: |
+            comet-${{ matrix.name }}.nro
+            comet-${{ matrix.name }}.source.txt
+            comet-${{ matrix.name }}-core-source.tar.gz
+          retention-days: 14
+
+  release:
+    needs: comet
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la out
+          [ -n "$(ls out/*.nro 2>/dev/null)" ] || { echo "nothing built"; exit 1; }
+          git archive --format=tar.gz --prefix=lumrift-comet/ -o out/lumrift-comet-source.tar.gz HEAD
+          {
+            echo "Automatic build of ${GITHUB_SHA::7}."
+            echo
+            echo "Each comet-<core>.nro is Lumrift Comet built with one libretro core. Lumrift installs these for you;"
+            echo "to run one by hand, start it with a game path. Source for Comet and for every core is attached,"
+            echo "as the GPL requires (each core's exact commit is in its .source.txt)."
+          } > notes.md
+          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create latest out/* --title "Lumrift Comet (latest build)" --notes-file notes.md --target "$GITHUB_SHA"

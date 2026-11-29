@@ -1,0 +1,8 @@
+build-*/
+core-src/
+core-*.a
+comet-*.nro
+comet-*.nacp
+comet-*.elf
+comet-*.map
+include/libretro.h
