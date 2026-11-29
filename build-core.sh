@@ -13,6 +13,23 @@ fail() {
     exit 1
 }
 
+# libretro-common: helper code that statically linked cores expect the player to provide
+# (files, paths, strings). MIT-style license; see lc/LICENSE after this runs.
+if [ ! -d lc ]; then
+    git clone --depth 1 https://github.com/libretro/libretro-common lc-src > /tmp/lc.log 2>&1 || fail "libretro-common clone failed" /tmp/lc.log
+    mkdir -p lc lc-include
+    cp -r lc-src/include/. lc-include/
+    for f in compat/compat_strl.c compat/compat_posix_string.c compat/compat_strcasestr.c compat/fopen_utf8.c \
+             encodings/encoding_utf.c file/file_path.c file/file_path_io.c file/retro_dirent.c \
+             streams/file_stream.c streams/file_stream_transforms.c streams/memory_stream.c \
+             string/stdstring.c vfs/vfs_implementation.c time/rtime.c lists/string_list.c lists/dir_list.c \
+             memmap/memalign.c features/features_cpu.c; do
+        cp "lc-src/$f" lc/
+    done
+    cp lc-src/LICENSE* lc/ 2>/dev/null || true
+    ( cd lc-src && git log -1 --format="libretro/libretro-common %H" ) > lc/SOURCE.txt
+fi
+
 rm -rf core-src
 git clone --depth 1 --recurse-submodules --shallow-submodules "https://github.com/$repo" core-src > /tmp/clone.log 2>&1 \
     || fail "clone failed" /tmp/clone.log

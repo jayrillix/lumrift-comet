@@ -14,8 +14,8 @@ TITLE     ?= Lumrift Comet ($(CORE))
 VERSION   ?= 0.1.0
 TARGET    := comet-$(CORE)
 BUILD     := build-$(CORE)
-SOURCES   := source
-INCLUDES  := include
+SOURCES   := source lc
+INCLUDES  := include lc-include
 APP_TITLE   := $(TITLE)
 APP_AUTHOR  := Lumrift Comet contributors
 APP_VERSION := $(VERSION)
@@ -27,7 +27,9 @@ CFLAGS   := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) $(INCLUDE) -D__S
             `$(PREFIX)pkg-config --cflags sdl2 SDL2_ttf`
 CXXFLAGS := $(CFLAGS) -std=gnu++17 -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
-LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+CFLAGS   += -D__STDC_CONSTANT_MACROS -DHAVE_STRL -DHAVE_LIBNX
+# Some cores carry their own copy of a libretro-common file; the first definition wins.
+LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--allow-multiple-definition
 LIBS     := $(CORE_LIB) `$(PREFIX)pkg-config --libs sdl2 SDL2_ttf` -lz -lnx -lstdc++ -lm
 LIBDIRS  := $(PORTLIBS) $(LIBNX)
 
