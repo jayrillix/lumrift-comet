@@ -147,6 +147,7 @@ static struct {
     uint64_t held[4] = {}, menuHeld = 0;
     HidAnalogStickState sticks[4][2] = {};
     std::map<std::string, Option> options;
+    std::map<std::string, std::string> overrides;
     std::vector<std::string> optionOrder;
     bool optionsChanged = false;
     std::string systemDir, saveDir, gameBase, gamePath;
@@ -284,6 +285,23 @@ static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsi
     return 0;
 }
 
+static void loadOverrides() {
+    FILE* f = fopen((std::string(ROOT) + "/options/" + COMET_CORE + ".opt").c_str(), "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        std::string l = line;
+        size_t eq = l.find('=');
+        if (l.empty() || l[0] == '#' || eq == std::string::npos) continue;
+        auto trim = [](std::string t) {
+            size_t a = t.find_first_not_of(" \t\r\n\""), b = t.find_last_not_of(" \t\r\n\"");
+            return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+        };
+        P.overrides[trim(l.substr(0, eq))] = trim(l.substr(eq + 1));
+    }
+    fclose(f);
+}
+
 static bool envCb(unsigned cmd, void* data) {
     switch (cmd & ~RETRO_ENVIRONMENT_EXPERIMENTAL) {
         case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
@@ -325,6 +343,12 @@ static bool envCb(unsigned cmd, void* data) {
                     if (b == std::string::npos) b = vals.size();
                     if (b > a) o.values.push_back(vals.substr(a, b - a));
                 }
+                // Overrides from sdmc:/config/lumrift-comet/options/<core>.opt ("key = value" lines),
+                // which a launcher can write (for example, to skip a BIOS intro).
+                auto ov = P.overrides.find(v->key);
+                if (ov != P.overrides.end())
+                    for (size_t k = 0; k < o.values.size(); k++)
+                        if (o.values[k] == ov->second) o.cur = k;
                 if (!P.options.count(v->key)) P.optionOrder.push_back(v->key);
                 P.options[v->key] = o;
             }
@@ -611,6 +635,7 @@ int main(int argc, char** argv) {
     P.gameBase = baseName(game);
     P.gamePath = game;
 
+    loadOverrides();
     retro_set_environment(envCb);
     retro_set_video_refresh(videoCb);
     retro_set_audio_sample(audioSampleCb);

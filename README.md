@@ -23,6 +23,7 @@ Up to four players are supported.
 | Path | What |
 |---|---|
 | `sdmc:/config/lumrift-comet/saves/<core>/` | In-game saves (`.srm`, written every 10 s and on quit), save states (`.state`, `.state1`–`.state9`) and the automatic quit state (`.auto`) |
+| `sdmc:/config/lumrift-comet/options/<core>.opt` | Emulator options to change from their defaults, one `key = value` per line (Lumrift writes some, like skipping the PlayStation BIOS intro) |
 | `sdmc:/config/lumrift-comet/system/` | BIOS files, if the folder exists; otherwise `sdmc:/retroarch/system/` is used |
 
 No games, BIOS files or keys are included or downloaded.
