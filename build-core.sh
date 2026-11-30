@@ -36,6 +36,10 @@ git clone --depth 1 --recurse-submodules --shallow-submodules "https://github.co
     || fail "clone failed" /tmp/clone.log
 ( cd core-src && git log -1 --format="$repo %H" ) > "comet-$name.source.txt"
 
+# A few cores need small fixes for today's libnx; patches/<name>.sh makes them in the core's source.
+if [ -f "patches/$name.sh" ]; then
+    ( cd core-src && bash "$root/patches/$name.sh" ) || fail "patching $name failed" /dev/null
+fi
 cd "core-src/$sub"
 mk=(make)
 [ -f Makefile.libretro ] && mk=(make -f Makefile.libretro)
