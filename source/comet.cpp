@@ -148,6 +148,7 @@ static struct {
     PadState pads[4];
     uint64_t held[4] = {}, menuHeld = 0;
     HidAnalogStickState sticks[4][2] = {};
+    unsigned padDevice[4] = {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD};
     std::map<std::string, Option> options;
     std::map<std::string, std::string> overrides;
     std::vector<std::string> optionOrder;
@@ -442,9 +443,31 @@ static const struct {
 
 static void inputPollCb() {}
 
+// Systems whose games read a real analog stick. On every other system the left stick moves like
+// the D-pad, as it does in Lumrift's built-in engine.
+static bool analogCore() {
+    static const char* const ANALOG[] = {"mupen64plus_next", "ppsspp", "flycast", "pcsx_rearmed"};
+    for (const char* c : ANALOG)
+        if (!strcmp(COMET_CORE, c)) return true;
+    return false;
+}
+
+// The left stick as D-pad directions: past a third of the way, so diagonals still register.
+static uint64_t stickAsDpad(unsigned port) {
+    const HidAnalogStickState& s = P.sticks[port][0];
+    const int t = 0x7fff / 3;
+    uint64_t d = 0;
+    if (s.x < -t) d |= HidNpadButton_Left;
+    if (s.x > t) d |= HidNpadButton_Right;
+    if (s.y > t) d |= HidNpadButton_Up;
+    if (s.y < -t) d |= HidNpadButton_Down;
+    return d;
+}
+
 static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsigned id) {
     if (port > 3) return 0;
     uint64_t h = P.held[port];
+    if (!analogCore()) h |= stickAsDpad(port);
     if (G.swapAB) {
         uint64_t a = h & HidNpadButton_A, b = h & HidNpadButton_B;
         h = (h & ~(uint64_t)(HidNpadButton_A | HidNpadButton_B)) | (a ? HidNpadButton_B : 0) | (b ? HidNpadButton_A : 0);
@@ -575,9 +598,24 @@ static bool envCb(unsigned cmd, void* data) {
         case RETRO_ENVIRONMENT_GET_LANGUAGE:
             *(unsigned*)data = RETRO_LANGUAGE_ENGLISH;
             return true;
+        case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO: {
+            // Prefer a pad with sticks when the core offers one (PlayStation: DualShock), so
+            // games that use the sticks get them.
+            const retro_controller_info* info = (const retro_controller_info*)data;
+            for (unsigned port = 0; info && info[port].types && port < 4; port++)
+                for (unsigned t = 0; t < info[port].num_types; t++) {
+                    const retro_controller_description& d = info[port].types[t];
+                    std::string n = d.desc ? d.desc : "";
+                    if ((d.id & RETRO_DEVICE_MASK) == RETRO_DEVICE_ANALOG ||
+                        n.find("DualShock") != std::string::npos || n.find("Analog") != std::string::npos) {
+                        P.padDevice[port] = d.id;
+                        break;
+                    }
+                }
+            return true;
+        }
         case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
         case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
-        case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
         case RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO:
         case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
@@ -1135,7 +1173,10 @@ int main(int argc, char** argv) {
         retro_get_system_av_info(&P.av);
         P.aspect = P.av.geometry.aspect_ratio > 0 ? P.av.geometry.aspect_ratio
                                                   : (float)P.av.geometry.base_width / P.av.geometry.base_height;
-        for (unsigned port = 0; port < 4; port++) retro_set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
+        for (unsigned port = 0; port < 4; port++) {
+            retro_set_controller_port_device(port, P.padDevice[port]);
+            if (P.padDevice[port] != RETRO_DEVICE_JOYPAD) logLine("port %u: controller type %u (with sticks)", port + 1, P.padDevice[port]);
+        }
         if (HW.on) {
             std::string hwErr;
             if (!hwStart(hwErr)) {
