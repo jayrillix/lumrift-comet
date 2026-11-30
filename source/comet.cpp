@@ -181,6 +181,39 @@ static void logCb(enum retro_log_level level, const char* fmt, ...) {
 #endif
 }
 
+// --- per-game settings -----------------------------------------------------------------------
+// Kept in sdmc:/config/lumrift-comet/games/<core>/<game>.ini.
+enum { SCREEN_ORIGINAL, SCREEN_SMOOTH, SCREEN_SCANLINES, SCREEN_COUNT };
+enum { SIZE_FIT, SIZE_INTEGER, SIZE_STRETCH, SIZE_COUNT };
+static const char* SCREEN_NAMES[] = {"Original", "Smooth", "Scanlines"};
+static const char* SIZE_NAMES[] = {"Fit", "Pixel perfect", "Stretch"};
+
+// Systems whose pads have no ZL/ZR of their own: those buttons rewind and fast-forward by default.
+static bool hotkeysByDefault() { return strcmp(COMET_CORE, "pcsx_rearmed") != 0; }
+
+static struct {
+    int screen = SCREEN_ORIGINAL, size = SIZE_FIT;
+    bool hotkeys = true, swapAB = false;
+} G;
+
+static std::string gameIniPath();
+
+static void loadGameSettings() {
+    G.hotkeys = hotkeysByDefault();
+    FILE* f = fopen(gameIniPath().c_str(), "r");
+    if (!f) return;
+    char k[64], v[64];
+    while (fscanf(f, " %63[^= ] = %63s", k, v) == 2) {
+        if (!strcmp(k, "screen")) G.screen = std::clamp(atoi(v), 0, SCREEN_COUNT - 1);
+        else if (!strcmp(k, "size")) G.size = std::clamp(atoi(v), 0, SIZE_COUNT - 1);
+        else if (!strcmp(k, "hotkeys")) G.hotkeys = atoi(v) != 0;
+        else if (!strcmp(k, "swap_ab")) G.swapAB = atoi(v) != 0;
+    }
+    fclose(f);
+}
+
+static void saveGameSettings();
+
 // --- libretro callbacks ----------------------------------------------------------------------
 static void setTexture(int w, int h) {
     if (P.tex && w <= P.texW && h <= P.texH) return;
@@ -191,7 +224,7 @@ static void setTexture(int w, int h) {
                : P.fmt == RETRO_PIXEL_FORMAT_RGB565 ? SDL_PIXELFORMAT_RGB565
                                                     : SDL_PIXELFORMAT_ARGB1555;
     P.tex = SDL_CreateTexture(P.ren, P.texFmt, SDL_TEXTUREACCESS_STREAMING, P.texW, P.texH);
-    SDL_SetTextureScaleMode(P.tex, SDL_ScaleModeLinear);
+
 }
 
 static int lastW = 0, lastH = 0;
@@ -236,7 +269,7 @@ static void audioSampleCb(int16_t l, int16_t r) {
 }
 
 static size_t audioBatchCb(const int16_t* d, size_t frames) {
-    queueAudio(d, frames);
+    P.audioBuf.insert(P.audioBuf.end(), d, d + frames * 2);  // queued once per shown frame
     return frames;
 }
 
@@ -260,6 +293,11 @@ static void inputPollCb() {}
 static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsigned id) {
     if (port > 3) return 0;
     uint64_t h = P.held[port];
+    if (G.swapAB) {
+        uint64_t a = h & HidNpadButton_A, b = h & HidNpadButton_B;
+        h = (h & ~(uint64_t)(HidNpadButton_A | HidNpadButton_B)) | (a ? HidNpadButton_B : 0) | (b ? HidNpadButton_A : 0);
+    }
+    if (port == 0 && G.hotkeys) h &= ~(uint64_t)(HidNpadButton_ZL | HidNpadButton_ZR);  // they rewind / fast-forward
     device &= RETRO_DEVICE_MASK;
     if (device == RETRO_DEVICE_JOYPAD) {
         if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
@@ -412,6 +450,16 @@ static std::string statePath(int slot) {
     return P.saveDir + "/" + P.gameBase + (slot < 0 ? ".auto" : ".state" + (slot ? std::to_string(slot) : ""));
 }
 
+static std::string gameIniPath() { return std::string(ROOT) + "/games/" + COMET_CORE + "/" + P.gameBase + ".ini"; }
+
+static void saveGameSettings() {
+    mkdirs(std::string(ROOT) + "/games/" + COMET_CORE);
+    char buf[160];
+    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\n", G.screen, G.size,
+                     G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0);
+    writeFile(gameIniPath(), buf, n);
+}
+
 static void loadSram() {
     size_t n = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
     void* p = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
@@ -444,6 +492,111 @@ static bool loadState(int slot) {
 static const SDL_Color C_TEXT{244, 238, 255, 255}, C_DIM{169, 156, 196, 255}, C_ACCENT{204, 119, 255, 255},
     C_PANEL{30, 20, 60, 238}, C_HILITE{150, 90, 220, 235};
 
+// --- rewind ----------------------------------------------------------------------------------
+// Recent moments, compressed, in a ring of about 48 MB. Hold ZL to go back.
+struct Rewind {
+    std::vector<std::vector<uint8_t>> ring;
+    size_t bytes = 0, head = 0, count = 0;
+    std::vector<uint8_t> raw;
+    int frame = 0, every = 2;
+    static const size_t BUDGET = 48u << 20;
+
+    void reset() { ring.clear(); bytes = head = count = 0; }
+    void capture() {
+        size_t n = retro_serialize_size();
+        if (!n) return;
+        every = n > (512u << 10) ? 8 : n > (128u << 10) ? 4 : 2;
+        if (++frame % every) return;
+        raw.resize(n);
+        if (!retro_serialize(raw.data(), n)) return;
+        uLongf cap = compressBound(n);
+        std::vector<uint8_t> z(cap + 8);
+        memcpy(z.data(), &n, 8);
+        if (compress2(z.data() + 8, &cap, raw.data(), n, 1) != Z_OK) return;
+        z.resize(cap + 8);
+        z.shrink_to_fit();
+        size_t slots = std::max<size_t>(16, BUDGET / std::max<size_t>(1, z.size()));
+        if (ring.size() != slots) { reset(); ring.resize(slots); }
+        bytes -= ring[head].size();
+        bytes += z.size();
+        ring[head] = std::move(z);
+        head = (head + 1) % ring.size();
+        count = std::min(count + 1, ring.size());
+    }
+    bool step() {  // back one capture; false when nothing older is kept
+        if (!count) return false;
+        head = (head + ring.size() - 1) % ring.size();
+        std::vector<uint8_t>& z = ring[head];
+        count--;
+        if (z.size() < 8) return false;
+        size_t n;
+        memcpy(&n, z.data(), 8);
+        raw.resize(n);
+        uLongf out = n;
+        if (uncompress(raw.data(), &out, z.data() + 8, z.size() - 8) != Z_OK) return false;
+        return retro_unserialize(raw.data(), n);
+    }
+} RW;
+
+// --- cheats ----------------------------------------------------------------------------------
+// libretro cheat files (.cht): Lumrift downloads them for each game from libretro's database
+// into sdmc:/config/lumrift-comet/cheats/<core>/<game>.cht. The emulator applies the codes
+// (Game Genie, Action Replay, GameShark...). Which ones are on is kept in <game>.cht.on.
+struct Cheat {
+    std::string desc, code;
+    bool on = false;
+};
+static std::vector<Cheat> CHEATS;
+
+static std::string cheatPath() { return std::string(ROOT) + "/cheats/" + COMET_CORE + "/" + P.gameBase + ".cht"; }
+
+static std::string chtValue(const std::string& line) {
+    size_t eq = line.find('=');
+    if (eq == std::string::npos) return "";
+    std::string v = line.substr(eq + 1);
+    size_t a = v.find_first_not_of(" \t\""), b = v.find_last_not_of(" \t\r\n\"");
+    return a == std::string::npos ? "" : v.substr(a, b - a + 1);
+}
+
+static void applyCheats() {
+    retro_cheat_reset();
+    for (size_t i = 0; i < CHEATS.size(); i++)
+        if (CHEATS[i].on) retro_cheat_set((unsigned)i, true, CHEATS[i].code.c_str());
+}
+
+static void loadCheats() {
+    CHEATS.clear();
+    FILE* f = fopen(cheatPath().c_str(), "r");
+    if (!f) return;
+    std::map<int, Cheat> byIndex;
+    char buf[1024];
+    while (fgets(buf, sizeof buf, f)) {
+        std::string l = buf;
+        int idx;
+        char field[32];
+        if (sscanf(l.c_str(), "cheat%d_%31[a-z]", &idx, field) != 2 || idx < 0 || idx > 9999) continue;
+        if (!strcmp(field, "desc")) byIndex[idx].desc = chtValue(l);
+        else if (!strcmp(field, "code")) byIndex[idx].code = chtValue(l);
+    }
+    fclose(f);
+    for (auto& kv : byIndex)
+        if (!kv.second.code.empty()) CHEATS.push_back(kv.second);
+    if (FILE* on = fopen((cheatPath() + ".on").c_str(), "r")) {
+        int i;
+        while (fscanf(on, "%d", &i) == 1)
+            if (i >= 0 && i < (int)CHEATS.size()) CHEATS[i].on = true;
+        fclose(on);
+    }
+    applyCheats();
+}
+
+static void saveCheatsOn() {
+    std::string s;
+    for (size_t i = 0; i < CHEATS.size(); i++)
+        if (CHEATS[i].on) s += std::to_string(i) + "\n";
+    writeFile(cheatPath() + ".on", s.data(), s.size());
+}
+
 // --- drawing ---------------------------------------------------------------------------------
 static void text(TTF_Font* f, const std::string& s, int x, int y, SDL_Color c, bool center = false) {
     if (!f || s.empty()) return;
@@ -467,10 +620,33 @@ static void drawGame() {
     SDL_SetRenderDrawColor(P.ren, 0, 0, 0, 255);
     SDL_RenderClear(P.ren);
     if (!P.tex || !lastW) return;
-    int dh = H, dw = (int)(H * P.aspect + 0.5f);
-    if (dw > W) { dw = W; dh = (int)(W / P.aspect + 0.5f); }
+    int dw, dh;
+    if (G.size == SIZE_STRETCH) {
+        dw = W;
+        dh = H;
+    } else {
+        dh = H;
+        dw = (int)(H * P.aspect + 0.5f);
+        if (dw > W) { dw = W; dh = (int)(W / P.aspect + 0.5f); }
+        if (G.size == SIZE_INTEGER) {  // whole multiples of the game's height: every pixel the same size
+            int k = std::max(1, H / lastH);
+            dh = lastH * k;
+            dw = (int)(dh * P.aspect + 0.5f);
+        }
+    }
+    SDL_SetTextureScaleMode(P.tex, G.screen == SCREEN_SMOOTH ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
     SDL_Rect src{0, 0, lastW, lastH}, dst{(W - dw) / 2, (H - dh) / 2, dw, dh};
     SDL_RenderCopy(P.ren, P.tex, &src, &dst);
+    if (G.screen == SCREEN_SCANLINES && dh >= lastH * 2) {
+        SDL_SetRenderDrawBlendMode(P.ren, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(P.ren, 0, 0, 0, 90);
+        float step = (float)dh / lastH;
+        for (int i = 0; i < lastH; i++) {
+            int y = dst.y + (int)(i * step + step * 0.55f);
+            SDL_Rect line{dst.x, y, dw, std::max(1, (int)(step * 0.4f))};
+            SDL_RenderFillRect(P.ren, &line);
+        }
+    }
 }
 
 static void drawToast() {
@@ -515,13 +691,59 @@ static void textClipped(TTF_Font* f, std::string s, int x, int y, int maxW, SDL_
     text(f, s, x, y, c);
 }
 
+static void drawPanel(int px, int py, int pw, int ph) {
+    fill(px, py, pw, ph, C_PANEL);
+    fill(px, py, pw, 5, C_ACCENT);
+}
+
+// Cheat list: A turns a code on or off, B goes back.
+static void cheatMenu() {
+    int sel = 0, scroll = 0;
+    const int rows = 8, rowH = 54;
+    while (appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        int n = (int)CHEATS.size();
+        if (down & HidNpadButton_B) break;
+        if (n && (down & HidNpadButton_AnyUp)) sel = (sel + n - 1) % n;
+        if (n && (down & HidNpadButton_AnyDown)) sel = (sel + 1) % n;
+        if (n && (down & HidNpadButton_L)) sel = std::max(0, sel - rows);
+        if (n && (down & HidNpadButton_R)) sel = std::min(n - 1, sel + rows);
+        if (n && (down & HidNpadButton_A)) {
+            CHEATS[sel].on = !CHEATS[sel].on;
+            applyCheats();
+            saveCheatsOn();
+        }
+        if (sel < scroll) scroll = sel;
+        if (sel >= scroll + rows) scroll = sel - rows + 1;
+
+        drawGame();
+        fill(0, 0, W, H, {8, 4, 20, 110});
+        const int px = 150, pw = 980, ph = 150 + rows * rowH + 10, py = (H - ph) / 2 - 20;
+        drawPanel(px, py, pw, ph);
+        text(P.bigFont, "Cheats & GameShark", px + 44, py + 28, C_TEXT);
+        int on = 0;
+        for (auto& c : CHEATS) on += c.on;
+        text(P.font, n ? std::to_string(n) + " codes, " + std::to_string(on) + " on" : "No codes for this game", px + 46, py + 82, C_DIM);
+        for (int r = 0; r < rows && scroll + r < n; r++) {
+            int i = scroll + r, y = py + 132 + r * rowH;
+            if (i == sel) fill(px + 30, y - 6, pw - 60, rowH - 6, C_HILITE);
+            textClipped(P.font, CHEATS[i].desc.empty() ? CHEATS[i].code : CHEATS[i].desc, px + 48, y + 2, pw - 230, C_TEXT);
+            textRight(P.font, CHEATS[i].on ? "On" : "Off", px + pw - 50, y + 2, CHEATS[i].on ? C_TEXT : C_DIM);
+        }
+        text(P.font, "A  On/off       B  Back       L R  Page", W / 2, py + ph + 18, C_TEXT, true);
+        SDL_RenderPresent(P.ren);
+    }
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
+}
+
 static MenuResult pauseMenu() {
     if (P.audio) SDL_PauseAudioDevice(P.audio, 1);
     static int slot = 0;
     int sel = 0;
     MenuResult result = MENU_RESUME;
     bool open = true;
-    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_RESET, M_QUIT, M_COUNT };
+    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_CHEATS, M_CONTROLS, M_RESET, M_QUIT, M_COUNT };
     // Wait for the menu combo to be released so it doesn't act straight away.
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
     while (open && appletMainLoop()) {
@@ -529,10 +751,22 @@ static MenuResult pauseMenu() {
         readButtons(&down);
         if (down & HidNpadButton_AnyUp) sel = (sel + M_COUNT - 1) % M_COUNT;
         if (down & HidNpadButton_AnyDown) sel = (sel + 1) % M_COUNT;
-        bool left = down & HidNpadButton_AnyLeft, right = down & HidNpadButton_AnyRight;
-        if (sel == M_SLOT && (left || right)) slot = (slot + (right ? 1 : 9)) % 10;
+        bool left = down & HidNpadButton_AnyLeft, right = down & HidNpadButton_AnyRight, a = down & HidNpadButton_A;
+        int dir = right || a ? 1 : left ? -1 : 0;
         if (down & (HidNpadButton_B | HidNpadButton_Plus)) open = false;
-        if (down & HidNpadButton_A) {
+        bool changed = false;
+        if (dir) {
+            switch (sel) {
+                case M_SLOT: slot = (slot + 10 + dir) % 10; break;
+                case M_HOTKEYS: G.hotkeys = !G.hotkeys; changed = true; break;
+                case M_SCREEN: G.screen = (G.screen + SCREEN_COUNT + dir) % SCREEN_COUNT; changed = true; break;
+                case M_SIZE: G.size = (G.size + SIZE_COUNT + dir) % SIZE_COUNT; changed = true; break;
+                case M_CONTROLS: G.swapAB = !G.swapAB; changed = true; break;
+                default: break;
+            }
+        }
+        if (changed) saveGameSettings();
+        if (a) {
             switch (sel) {
                 case M_RESUME: open = false; break;
                 case M_SAVE:
@@ -541,11 +775,13 @@ static MenuResult pauseMenu() {
                     break;
                 case M_LOAD:
                     toast(loadState(slot) ? "Loaded slot %d" : "Nothing saved in slot %d", slot);
+                    RW.reset();
                     open = false;
                     break;
-                case M_SLOT: slot = (slot + 1) % 10; break;
+                case M_CHEATS: cheatMenu(); break;
                 case M_RESET:
                     retro_reset();
+                    RW.reset();
                     toast("Game reset");
                     open = false;
                     break;
@@ -553,27 +789,36 @@ static MenuResult pauseMenu() {
                     result = MENU_QUIT;
                     open = false;
                     break;
+                default: break;
             }
         }
 
         drawGame();
         fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, rowH = 62, top = 70;
-        int ph = 150 + M_COUNT * rowH + 20;
-        int py = (H - ph) / 2 - 20;
-        fill(px, py, pw, ph, C_PANEL);
-        fill(px, py, pw, 5, C_ACCENT);
-        textClipped(P.bigFont, P.gameBase, px + 44, py + 28, pw - 88, C_TEXT);
-        text(P.font, P.sys.library_name ? P.sys.library_name : COMET_CORE, px + 46, py + 82, C_DIM);
-        const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", "Reset game", "Quit to Lumrift"};
+        const int px = 150, pw = 980, rowH = 47;
+        int ph = 138 + M_COUNT * rowH + 12;
+        int py = (H - ph) / 2 - 16;
+        drawPanel(px, py, pw, ph);
+        textClipped(P.bigFont, P.gameBase, px + 44, py + 22, pw - 88, C_TEXT);
+        text(P.font, P.sys.library_name ? P.sys.library_name : COMET_CORE, px + 46, py + 74, C_DIM);
+        int on = 0;
+        for (auto& c : CHEATS) on += c.on;
+        std::string vals[M_COUNT];
+        vals[M_SLOT] = std::to_string(slot);
+        vals[M_HOTKEYS] = G.hotkeys ? "On" : "Off";
+        vals[M_SCREEN] = SCREEN_NAMES[G.screen];
+        vals[M_SIZE] = SIZE_NAMES[G.size];
+        vals[M_CHEATS] = CHEATS.empty() ? "None" : on ? std::to_string(on) + " on" : std::to_string(CHEATS.size());
+        vals[M_CONTROLS] = G.swapAB ? "A and B swapped" : "Default";
+        const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", "Rewind (ZL) and fast-forward (ZR)",
+                                       "Screen", "Size", "Cheats & GameShark", "Controls", "Reset game", "Quit to Lumrift"};
         for (int i = 0; i < M_COUNT; i++) {
-            int y = py + 132 + i * rowH;
-            if (i == sel) fill(px + 30, y - 6, pw - 60, rowH - 8, C_HILITE);
-            text(P.font, labels[i], px + 48, y + 2, C_TEXT);
-            if (i == M_SLOT) textRight(P.font, (i == sel ? "\xe2\x86\x90 " : "") + std::to_string(slot) + (i == sel ? " \xe2\x86\x92" : ""), px + pw - 50, y + 2, C_TEXT);
+            int y = py + 122 + i * rowH;
+            if (i == sel) fill(px + 30, y - 5, pw - 60, rowH - 4, C_HILITE);
+            text(P.font, labels[i], px + 48, y, C_TEXT);
+            if (!vals[i].empty()) textRight(P.font, vals[i], px + pw - 50, y, C_TEXT);
         }
-        (void)top;
-        text(P.font, "B  Resume       A  Select", W / 2, py + ph + 18, C_TEXT, true);
+        text(P.font, "B  Resume       A  Select", W / 2, py + ph + 16, C_TEXT, true);
         drawToast();
         SDL_RenderPresent(P.ren);
     }
@@ -704,6 +949,8 @@ int main(int argc, char** argv) {
         P.audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);  // SDL converts to the Switch's rate
         if (P.audio) SDL_PauseAudioDevice(P.audio, 0);
         loadSram();
+        loadGameSettings();
+        loadCheats();
         toast("Press + and \xe2\x88\x92 together for the menu");
 
         Uint32 lastSave = SDL_GetTicks();
@@ -719,10 +966,26 @@ int main(int argc, char** argv) {
                 if (pauseMenu() == MENU_QUIT) break;
                 continue;
             }
-            retro_run();
-            if (!P.audioBuf.empty()) {
-                queueAudio(P.audioBuf.data(), P.audioBuf.size() / 2);
-                P.audioBuf.clear();
+            bool rewinding = G.hotkeys && (P.held[0] & HidNpadButton_ZL);
+            bool fast = G.hotkeys && (P.held[0] & HidNpadButton_ZR) && !rewinding;
+            if (rewinding) {
+                // Step back and show that moment (no sound while rewinding).
+                if (RW.step()) {
+                    retro_run();
+                    P.audioBuf.clear();
+                    if (P.audio) SDL_ClearQueuedAudio(P.audio);
+                }
+            } else {
+                int runs = fast ? 3 : 1;
+                for (int r = 0; r < runs; r++) {
+                    retro_run();
+                    RW.capture();
+                    if (r < runs - 1) P.audioBuf.clear();  // fast-forward: keep one frame's sound
+                }
+                if (!P.audioBuf.empty()) {
+                    queueAudio(P.audioBuf.data(), P.audioBuf.size() / 2);
+                    P.audioBuf.clear();
+                }
             }
             drawGame();
             drawToast();
