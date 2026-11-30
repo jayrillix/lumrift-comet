@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <switch.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -169,16 +170,37 @@ static void toast(const char* fmt, ...) {
     P.toastUntil = SDL_GetTicks() + 2500;
 }
 
-static void logCb(enum retro_log_level level, const char* fmt, ...) {
-    (void)level;
-#ifdef COMET_DEBUG
+// What happened on the last run, step by step, so a crash can be traced:
+// sdmc:/config/lumrift-comet/last-run.log (rewritten every launch, flushed after each line).
+static FILE* g_log = nullptr;
+static int g_logLines = 0;
+
+static void logLine(const char* fmt, ...) {
+    if (!g_log || g_logLines > 3000) return;
     va_list ap;
     va_start(ap, fmt);
-    vprintf(fmt, ap);
+    vfprintf(g_log, fmt, ap);
     va_end(ap);
-#else
-    (void)fmt;
-#endif
+    size_t n = strlen(fmt);
+    if (!n || fmt[n - 1] != '\n') fputc('\n', g_log);
+    fflush(g_log);
+    fsync(fileno(g_log));
+    g_logLines++;
+}
+
+static void logCb(enum retro_log_level level, const char* fmt, ...) {
+    if (!g_log || g_logLines > 3000) return;
+    static const char* L[] = {"debug", "info", "warn", "error"};
+    fprintf(g_log, "[core %s] ", L[std::min((int)level, 3)]);
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    size_t n = strlen(fmt);
+    if (!n || fmt[n - 1] != '\n') fputc('\n', g_log);
+    fflush(g_log);
+    fsync(fileno(g_log));
+    g_logLines++;
 }
 
 // --- per-game settings -----------------------------------------------------------------------
@@ -918,7 +940,20 @@ int main(int argc, char** argv) {
     P.systemDir = exists("sdmc:/config/lumrift-comet/system") ? "sdmc:/config/lumrift-comet/system" : "sdmc:/retroarch/system";
     P.saveDir = std::string(ROOT) + "/saves/" + COMET_CORE;
     mkdirs(P.saveDir);
+    g_log = fopen((std::string(ROOT) + "/last-run.log").c_str(), "w");
+    {
+        u64 total = 0, used = 0;
+        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+        AppletType at = appletGetAppletType();
+        logLine("Lumrift Comet %s (%s)", COMET_VERSION, COMET_CORE);
+        logLine("game: %s", game.c_str());
+        logLine("mode: %s, memory %llu MB (%llu MB used)",
+                at == AppletType_Application || at == AppletType_SystemApplication ? "full (title takeover)" : "applet (album, limited memory)",
+                (unsigned long long)(total >> 20), (unsigned long long)(used >> 20));
+    }
     P.gameBase = baseName(game);
+    logLine("BIOS folder: %s", P.systemDir.c_str());
     P.gamePath = game;
 
     loadOverrides();
@@ -929,9 +964,16 @@ int main(int argc, char** argv) {
     retro_set_input_poll(inputPollCb);
     retro_set_input_state(inputStateCb);
     retro_get_system_info(&P.sys);
+    logLine("calling retro_init");
     retro_init();
+    logLine("retro_init done");
 
+    logLine("core: %s %s, needs full path: %d, extensions: %s", P.sys.library_name ? P.sys.library_name : "?",
+            P.sys.library_version ? P.sys.library_version : "", P.sys.need_fullpath ? 1 : 0,
+            P.sys.valid_extensions ? P.sys.valid_extensions : "");
+    logLine("loading the game");
     std::string err = game.empty() ? "No game was given. Start games from Lumrift." : loadGame(game);
+    logLine("load result: %s", err.empty() ? "ok" : err.c_str());
     if (!err.empty()) {
         errorScreen(err);
         retro_deinit();
@@ -990,11 +1032,14 @@ int main(int argc, char** argv) {
             drawGame();
             drawToast();
             SDL_RenderPresent(P.ren);
+            static int frames = 0;
+            if (++frames == 1 || frames == 60 || frames == 600) logLine("frame %d shown (%dx%d)", frames, lastW, lastH);
             if (SDL_GetTicks() - lastSave > 10000) {  // keep in-game saves safe even if the Switch is turned off
                 saveSram();
                 lastSave = SDL_GetTicks();
             }
         }
+        logLine("quitting");
         saveSram();
         saveState(-1);  // so a launcher can offer "continue where you left off"
         retro_unload_game();
