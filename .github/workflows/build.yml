@@ -22,12 +22,14 @@ jobs:
           - { name: stella2014,       repo: libretro/stella2014-libretro,      dir: . }   # Atari 2600
           - { name: mupen64plus_next, repo: libretro/mupen64plus-libretro-nx,  dir: . }   # Nintendo 64 (GPU; experimental)
           - { name: ppsspp,           repo: hrydgard/ppsspp,                   dir: libretro }   # PSP (GPU; experimental)
-          - { name: flycast,          repo: flyinghead/flycast,                dir: shell/libretro } # Dreamcast (GPU; experimental)
+          - { name: flycast,          repo: flyinghead/flycast,                dir: ., cmake: "-DLIBRETRO=ON" }  # Dreamcast (GPU; experimental)
     steps:
       - uses: actions/checkout@v4
       - name: libretro.h
         run: mkdir -p include && curl -fsSL -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
       - name: Build
+        env:
+          CORE_CMAKE: ${{ matrix.cmake }}
         run: bash build-core.sh "${{ matrix.name }}" "${{ matrix.repo }}" "${{ matrix.dir }}"
       - name: Core source (GPL)
         if: success()

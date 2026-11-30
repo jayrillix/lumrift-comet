@@ -41,10 +41,17 @@ if [ -f "patches/$name.sh" ]; then
     ( cd core-src && bash "$root/patches/$name.sh" ) || fail "patching $name failed" /dev/null
 fi
 cd "core-src/$sub"
-mk=(make)
-[ -f Makefile.libretro ] && mk=(make -f Makefile.libretro)
-# shellcheck disable=SC2086
-"${mk[@]}" platform=libnx -j"$(nproc)" $extra > /tmp/core.log 2>&1 || fail "core build failed" /tmp/core.log
+if [ -n "${CORE_CMAKE:-}" ]; then
+    # CMake cores (Flycast): devkitPro's Switch toolchain plus the core's own options
+    # shellcheck disable=SC2086
+    { cmake -S . -B build-nx -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" -DCMAKE_BUILD_TYPE=Release $CORE_CMAKE \
+        && cmake --build build-nx -j"$(nproc)"; } > /tmp/core.log 2>&1 || fail "core build failed" /tmp/core.log
+else
+    mk=(make)
+    [ -f Makefile.libretro ] && mk=(make -f Makefile.libretro)
+    # shellcheck disable=SC2086
+    "${mk[@]}" platform=libnx -j"$(nproc)" $extra > /tmp/core.log 2>&1 || fail "core build failed" /tmp/core.log
+fi
 lib=$(find . -name "*_libretro_libnx.a" | head -n 1)
 [ -n "$lib" ] || fail "no _libretro_libnx.a produced" /tmp/core.log
 cp "$lib" "$root/core-$name.a"
