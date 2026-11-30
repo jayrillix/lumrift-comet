@@ -440,6 +440,10 @@ static bool loadState(int slot) {
     return readFile(statePath(slot), d) && retro_unserialize(d.data(), d.size());
 }
 
+// Lumrift's colors (the same as lumrift.com).
+static const SDL_Color C_TEXT{244, 238, 255, 255}, C_DIM{169, 156, 196, 255}, C_ACCENT{204, 119, 255, 255},
+    C_PANEL{30, 20, 60, 238}, C_HILITE{150, 90, 220, 235};
+
 // --- drawing ---------------------------------------------------------------------------------
 static void text(TTF_Font* f, const std::string& s, int x, int y, SDL_Color c, bool center = false) {
     if (!f || s.empty()) return;
@@ -473,7 +477,8 @@ static void drawToast() {
     if (!P.toast[0] || SDL_GetTicks() > P.toastUntil) return;
     int w = 0, h = 0;
     TTF_SizeUTF8(P.font, P.toast, &w, &h);
-    fill(W / 2 - w / 2 - 20, H - 90, w + 40, h + 16, {10, 12, 30, 220});
+    fill(W / 2 - w / 2 - 20, H - 90, w + 40, h + 16, C_PANEL);
+    fill(W / 2 - w / 2 - 20, H - 90, w + 40, 3, C_ACCENT);
     text(P.font, P.toast, W / 2, H - 82, {255, 255, 255, 255}, true);
 }
 
@@ -486,61 +491,89 @@ static uint64_t readButtons(uint64_t* downOut) {
     return padGetButtons(&P.pads[0]);
 }
 
+// Lumrift's look: deep purple panel with an accent line on top, the game and emulator names,
+// a purple highlight, values on the right and the button hints underneath.
+
+static void textRight(TTF_Font* f, const std::string& s, int right, int y, SDL_Color c) {
+    int w = 0, h = 0;
+    if (f) TTF_SizeUTF8(f, s.c_str(), &w, &h);
+    text(f, s, right - w, y, c);
+}
+
+static void textClipped(TTF_Font* f, std::string s, int x, int y, int maxW, SDL_Color c) {
+    int w = 0, h = 0;
+    if (!f) return;
+    TTF_SizeUTF8(f, s.c_str(), &w, &h);
+    if (w > maxW) {
+        while (s.size() > 4 && w > maxW) {
+            s.pop_back();
+            while (!s.empty() && ((unsigned char)s.back() & 0xC0) == 0x80) s.pop_back();  // whole UTF-8 chars
+            TTF_SizeUTF8(f, (s + "...").c_str(), &w, &h);
+        }
+        s += "...";
+    }
+    text(f, s, x, y, c);
+}
+
 static MenuResult pauseMenu() {
     if (P.audio) SDL_PauseAudioDevice(P.audio, 1);
     static int slot = 0;
     int sel = 0;
-    const SDL_Color white{255, 255, 255, 255}, dim{170, 180, 210, 255}, accent{140, 170, 255, 255};
     MenuResult result = MENU_RESUME;
     bool open = true;
+    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_RESET, M_QUIT, M_COUNT };
     // Wait for the menu combo to be released so it doesn't act straight away.
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
     while (open && appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
-        std::vector<std::string> items = {"Resume",
-                                          "Save state  (slot " + std::to_string(slot) + ")",
-                                          "Load state  (slot " + std::to_string(slot) + ")",
-                                          "Reset game",
-                                          "Quit"};
-        if (down & (HidNpadButton_AnyUp)) sel = (sel + (int)items.size() - 1) % (int)items.size();
-        if (down & (HidNpadButton_AnyDown)) sel = (sel + 1) % (int)items.size();
-        if ((sel == 1 || sel == 2) && (down & HidNpadButton_AnyLeft)) slot = (slot + 9) % 10;
-        if ((sel == 1 || sel == 2) && (down & HidNpadButton_AnyRight)) slot = (slot + 1) % 10;
+        if (down & HidNpadButton_AnyUp) sel = (sel + M_COUNT - 1) % M_COUNT;
+        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % M_COUNT;
+        bool left = down & HidNpadButton_AnyLeft, right = down & HidNpadButton_AnyRight;
+        if (sel == M_SLOT && (left || right)) slot = (slot + (right ? 1 : 9)) % 10;
         if (down & (HidNpadButton_B | HidNpadButton_Plus)) open = false;
         if (down & HidNpadButton_A) {
             switch (sel) {
-                case 0: open = false; break;
-                case 1:
+                case M_RESUME: open = false; break;
+                case M_SAVE:
                     toast(saveState(slot) ? "Saved to slot %d" : "Couldn't save to slot %d", slot);
                     open = false;
                     break;
-                case 2:
+                case M_LOAD:
                     toast(loadState(slot) ? "Loaded slot %d" : "Nothing saved in slot %d", slot);
                     open = false;
                     break;
-                case 3:
+                case M_SLOT: slot = (slot + 1) % 10; break;
+                case M_RESET:
                     retro_reset();
                     toast("Game reset");
                     open = false;
                     break;
-                case 4:
+                case M_QUIT:
                     result = MENU_QUIT;
                     open = false;
                     break;
             }
         }
+
         drawGame();
-        fill(0, 0, W, H, {6, 8, 24, 170});
-        int px = W / 2 - 260, py = 150, ph = 90 + (int)items.size() * 62;
-        fill(px, py, 520, ph, {16, 20, 46, 235});
-        text(P.bigFont, P.gameBase, W / 2, py + 22, white, true);
-        for (size_t i = 0; i < items.size(); i++) {
-            int y = py + 90 + (int)i * 62;
-            if ((int)i == sel) fill(px + 16, y - 8, 488, 52, {80, 100, 220, 200});
-            text(P.font, items[i], px + 40, y, (int)i == sel ? white : dim);
+        fill(0, 0, W, H, {8, 4, 20, 110});
+        const int px = 150, pw = 980, rowH = 62, top = 70;
+        int ph = 150 + M_COUNT * rowH + 20;
+        int py = (H - ph) / 2 - 20;
+        fill(px, py, pw, ph, C_PANEL);
+        fill(px, py, pw, 5, C_ACCENT);
+        textClipped(P.bigFont, P.gameBase, px + 44, py + 28, pw - 88, C_TEXT);
+        text(P.font, P.sys.library_name ? P.sys.library_name : COMET_CORE, px + 46, py + 82, C_DIM);
+        const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", "Reset game", "Quit to Lumrift"};
+        for (int i = 0; i < M_COUNT; i++) {
+            int y = py + 132 + i * rowH;
+            if (i == sel) fill(px + 30, y - 6, pw - 60, rowH - 8, C_HILITE);
+            text(P.font, labels[i], px + 48, y + 2, C_TEXT);
+            if (i == M_SLOT) textRight(P.font, (i == sel ? "\xe2\x86\x90 " : "") + std::to_string(slot) + (i == sel ? " \xe2\x86\x92" : ""), px + pw - 50, y + 2, C_TEXT);
         }
-        text(P.font, "A  select     B  back     \xe2\x86\x90 \xe2\x86\x92  change slot", W / 2, py + ph + 18, accent, true);
+        (void)top;
+        text(P.font, "B  Resume       A  Select", W / 2, py + ph + 18, C_TEXT, true);
         drawToast();
         SDL_RenderPresent(P.ren);
     }
@@ -558,21 +591,29 @@ static void errorScreen(const std::string& msg) {
         uint64_t down;
         readButtons(&down);
         if (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus)) break;
-        SDL_SetRenderDrawColor(P.ren, 12, 14, 34, 255);
+        SDL_SetRenderDrawColor(P.ren, 23, 12, 41, 255);
         SDL_RenderClear(P.ren);
         text(P.bigFont, "Lumrift Comet couldn't start this game", W / 2, 260, {255, 255, 255, 255}, true);
         text(P.font, msg, W / 2, 330, {200, 205, 230, 255}, true);
-        text(P.font, "Press A to go back", W / 2, 420, {140, 170, 255, 255}, true);
+        text(P.font, "Press A to go back", W / 2, 420, C_ACCENT, true);
         SDL_RenderPresent(P.ren);
     }
 }
 
 // --- startup ---------------------------------------------------------------------------------
+// Lumrift's typeface (Space Grotesk, SIL Open Font License) when Lumrift is installed; otherwise
+// the Switch's own font.
 static bool openFonts() {
+    const char* reg = "sdmc:/config/lumrift/fonts/SpaceGrotesk-Regular.ttf";
+    const char* bold = "sdmc:/config/lumrift/fonts/SpaceGrotesk-Bold.ttf";
+    if (exists(reg)) P.font = TTF_OpenFont(reg, 30);
+    if (exists(bold)) P.bigFont = TTF_OpenFont(bold, 42);
+    else if (exists(reg) && (P.bigFont = TTF_OpenFont(reg, 42))) TTF_SetFontStyle(P.bigFont, TTF_STYLE_BOLD);
     PlFontData f;
-    if (R_FAILED(plGetSharedFontByType(&f, PlSharedFontType_Standard))) return false;
-    P.font = TTF_OpenFontRW(SDL_RWFromConstMem(f.address, f.size), 1, 30);
-    P.bigFont = TTF_OpenFontRW(SDL_RWFromConstMem(f.address, f.size), 1, 40);
+    bool sys = R_SUCCEEDED(plGetSharedFontByType(&f, PlSharedFontType_Standard));
+    if (!P.font && sys) P.font = TTF_OpenFontRW(SDL_RWFromConstMem(f.address, f.size), 1, 30);
+    if (!P.bigFont && sys && (P.bigFont = TTF_OpenFontRW(SDL_RWFromConstMem(f.address, f.size), 1, 42)))
+        TTF_SetFontStyle(P.bigFont, TTF_STYLE_BOLD);
     return P.font && P.bigFont;
 }
 
