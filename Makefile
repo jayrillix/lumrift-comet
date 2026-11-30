@@ -17,7 +17,7 @@ BUILD     := build-$(CORE)
 SOURCES   := source lc
 INCLUDES  := include lc-include
 APP_TITLE   := $(TITLE)
-APP_AUTHOR  := Lumrift Comet contributors
+APP_AUTHOR  := Jayrillix
 APP_VERSION := $(VERSION)
 ICON        := icon.jpg
 
