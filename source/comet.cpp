@@ -11,6 +11,7 @@
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
+#include <GLES2/gl2.h>
 #include <dirent.h>
 #include <switch.h>
 #include <sys/stat.h>
@@ -211,7 +212,9 @@ static const char* SCREEN_NAMES[] = {"Original", "Smooth", "Scanlines"};
 static const char* SIZE_NAMES[] = {"Fit", "Pixel perfect", "Stretch"};
 
 // Systems whose pads have no ZL/ZR of their own: those buttons rewind and fast-forward by default.
-static bool hotkeysByDefault() { return strcmp(COMET_CORE, "pcsx_rearmed") != 0; }
+// (PlayStation and the 3D systems use ZL/ZR themselves.)
+static bool hwRendering();
+static bool hotkeysByDefault() { return strcmp(COMET_CORE, "pcsx_rearmed") != 0 && !hwRendering(); }
 
 static struct {
     int screen = SCREEN_ORIGINAL, size = SIZE_FIT;
@@ -251,8 +254,135 @@ static void setTexture(int w, int h) {
 
 static int lastW = 0, lastH = 0;
 
+// --- hardware rendering (GPU cores: N64 and other 3D systems) ---------------------------------
+// The core draws with OpenGL in a context of its own, into a framebuffer Comet gives it. Each
+// frame is read back and shown through the same path as software cores, so the pause menu,
+// screen options and everything else work the same for both.
+static struct {
+    bool on = false;
+    retro_hw_render_callback cb{};
+    SDL_GLContext coreCtx = nullptr, sdlCtx = nullptr;
+    GLuint fbo = 0, color = 0, depth = 0;
+    int w = 0, h = 0;          // framebuffer size
+    std::vector<uint8_t> px;   // the last frame, RGBA
+    int frameW = 0, frameH = 0;
+    bool fresh = false;
+    SDL_Texture* out = nullptr;
+} HW;
+
+static bool hwRendering() { return HW.on; }
+static uintptr_t hwFramebuffer() { return HW.fbo; }
+static retro_proc_address_t hwProc(const char* sym) { return (retro_proc_address_t)SDL_GL_GetProcAddress(sym); }
+static void coreContext() { if (HW.on && HW.coreCtx) SDL_GL_MakeCurrent(P.win, HW.coreCtx); }
+static void menuContext() { if (HW.on && HW.sdlCtx) SDL_GL_MakeCurrent(P.win, HW.sdlCtx); }
+
+static bool hwStart(std::string& err) {
+    HW.sdlCtx = SDL_GL_GetCurrentContext();
+    const retro_hw_render_callback& cb = HW.cb;
+    SDL_GL_ResetAttributes();
+    switch (cb.context_type) {
+        case RETRO_HW_CONTEXT_OPENGLES2:
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+            break;
+        case RETRO_HW_CONTEXT_OPENGLES3:
+        case RETRO_HW_CONTEXT_OPENGLES_VERSION:
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, cb.version_major ? cb.version_major : 3);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, cb.version_major ? cb.version_minor : 0);
+            break;
+        case RETRO_HW_CONTEXT_OPENGL_CORE:
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, cb.version_major ? cb.version_major : 3);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, cb.version_major ? cb.version_minor : 3);
+            break;
+        default:  // RETRO_HW_CONTEXT_OPENGL: the old fixed profile
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+            break;
+    }
+    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
+    HW.coreCtx = SDL_GL_CreateContext(P.win);
+    if (!HW.coreCtx) {
+        err = std::string("Couldn't start the graphics for this emulator: ") + SDL_GetError();
+        SDL_GL_MakeCurrent(P.win, HW.sdlCtx);
+        return false;
+    }
+    SDL_GL_MakeCurrent(P.win, HW.coreCtx);
+    HW.w = std::clamp((int)std::max(P.av.geometry.max_width, P.av.geometry.base_width), 320, 1920);
+    HW.h = std::clamp((int)std::max(P.av.geometry.max_height, P.av.geometry.base_height), 240, 1080);
+    glGenFramebuffers(1, &HW.fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, HW.fbo);
+    glGenTextures(1, &HW.color);
+    glBindTexture(GL_TEXTURE_2D, HW.color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, HW.w, HW.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, HW.color, 0);
+    if (cb.depth) {
+        glGenRenderbuffers(1, &HW.depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, HW.depth);
+        const GLenum DEPTH24_STENCIL8 = 0x88F0, DEPTH_STENCIL_ATTACHMENT = 0x821A;
+        if (cb.stencil) {
+            glRenderbufferStorage(GL_RENDERBUFFER, DEPTH24_STENCIL8, HW.w, HW.h);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, HW.depth);
+        } else {
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, HW.w, HW.h);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, HW.depth);
+        }
+    }
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    logLine("hardware rendering: context type %d v%u.%u, framebuffer %dx%d status 0x%x, GL %s", (int)cb.context_type,
+            cb.version_major, cb.version_minor, HW.w, HW.h, (unsigned)status, (const char*)glGetString(GL_VERSION));
+    HW.px.resize((size_t)HW.w * HW.h * 4);
+    if (cb.context_reset) cb.context_reset();
+    logLine("core graphics context ready");
+    SDL_GL_MakeCurrent(P.win, HW.sdlCtx);
+    HW.out = SDL_CreateTexture(P.ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, HW.w, HW.h);
+    return HW.out != nullptr;
+}
+
+// Called by the core (inside retro_run, its context current) when a GPU frame is done.
+static void hwFrameDone(unsigned w, unsigned h) {
+    w = std::min<unsigned>(w, HW.w);
+    h = std::min<unsigned>(h, HW.h);
+    if (!w || !h) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, HW.fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, HW.px.data());
+    HW.frameW = w;
+    HW.frameH = h;
+    HW.fresh = true;
+}
+
+// With the menu's context current again: hand the frame to the texture that gets drawn.
+static void hwPresent() {
+    if (!HW.on || !HW.fresh || !HW.out) return;
+    HW.fresh = false;
+    SDL_Rect r{0, 0, HW.frameW, HW.frameH};
+    SDL_UpdateTexture(HW.out, &r, HW.px.data(), HW.frameW * 4);
+    lastW = HW.frameW;
+    lastH = HW.frameH;
+}
+
+// One emulated frame, whichever way the core draws.
+static void runCore() {
+    coreContext();
+    retro_run();
+    menuContext();
+    hwPresent();
+}
+
 static void videoCb(const void* data, unsigned w, unsigned h, size_t pitch) {
-    if (!data || data == RETRO_HW_FRAME_BUFFER_VALID) return;  // duplicate frame: keep the last one
+    if (data == RETRO_HW_FRAME_BUFFER_VALID) {
+        if (HW.on) hwFrameDone(w, h);
+        return;
+    }
+    if (!data) return;  // duplicate frame: keep the last one
     setTexture(w, h);
     int bpp = P.fmt == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2;
     void* px;
@@ -460,8 +590,20 @@ static bool envCb(unsigned cmd, void* data) {
         case RETRO_ENVIRONMENT_SHUTDOWN:
             P.running = false;
             return true;
+        case RETRO_ENVIRONMENT_SET_HW_RENDER: {
+            retro_hw_render_callback* cb = (retro_hw_render_callback*)data;
+            if (cb->context_type != RETRO_HW_CONTEXT_OPENGL && cb->context_type != RETRO_HW_CONTEXT_OPENGL_CORE &&
+                cb->context_type != RETRO_HW_CONTEXT_OPENGLES2 && cb->context_type != RETRO_HW_CONTEXT_OPENGLES3 &&
+                cb->context_type != RETRO_HW_CONTEXT_OPENGLES_VERSION)
+                return false;  // Vulkan and the rest: not offered
+            cb->get_current_framebuffer = hwFramebuffer;
+            cb->get_proc_address = hwProc;
+            HW.cb = *cb;
+            HW.on = true;
+            return true;
+        }
         default:
-            return false;  // includes hardware rendering, which this build doesn't offer yet
+            return false;
     }
 }
 
@@ -502,12 +644,19 @@ static bool saveState(int slot) {
     size_t n = retro_serialize_size();
     if (!n) return false;
     std::vector<uint8_t> d(n);
-    return retro_serialize(d.data(), n) && writeFile(statePath(slot), d.data(), n);
+    coreContext();
+    bool ok = retro_serialize(d.data(), n);
+    menuContext();
+    return ok && writeFile(statePath(slot), d.data(), n);
 }
 
 static bool loadState(int slot) {
     std::vector<uint8_t> d;
-    return readFile(statePath(slot), d) && retro_unserialize(d.data(), d.size());
+    if (!readFile(statePath(slot), d)) return false;
+    coreContext();
+    bool ok = retro_unserialize(d.data(), d.size());
+    menuContext();
+    return ok;
 }
 
 // Lumrift's colors (the same as lumrift.com).
@@ -641,7 +790,8 @@ static void fill(int x, int y, int w, int h, SDL_Color c) {
 static void drawGame() {
     SDL_SetRenderDrawColor(P.ren, 0, 0, 0, 255);
     SDL_RenderClear(P.ren);
-    if (!P.tex || !lastW) return;
+    SDL_Texture* shown = HW.on ? HW.out : P.tex;
+    if (!shown || !lastW) return;
     int dw, dh;
     if (G.size == SIZE_STRETCH) {
         dw = W;
@@ -656,9 +806,13 @@ static void drawGame() {
             dw = (int)(dh * P.aspect + 0.5f);
         }
     }
-    SDL_SetTextureScaleMode(P.tex, G.screen == SCREEN_SMOOTH ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+    // 3D frames are smooth unless Pixel-sharp is asked for; 2D ones sharp unless Smooth is.
+    bool smooth = HW.on ? G.screen != SCREEN_ORIGINAL || lastH * 2 > dh : G.screen == SCREEN_SMOOTH;
+    SDL_SetTextureScaleMode(shown, smooth ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
     SDL_Rect src{0, 0, lastW, lastH}, dst{(W - dw) / 2, (H - dh) / 2, dw, dh};
-    SDL_RenderCopy(P.ren, P.tex, &src, &dst);
+    // OpenGL's rows start at the bottom
+    SDL_RenderCopyEx(P.ren, shown, &src, &dst, 0, nullptr,
+                     HW.on && HW.cb.bottom_left_origin ? SDL_FLIP_VERTICAL : SDL_FLIP_NONE);
     if (G.screen == SCREEN_SCANLINES && dh >= lastH * 2) {
         SDL_SetRenderDrawBlendMode(P.ren, SDL_BLENDMODE_BLEND);
         SDL_SetRenderDrawColor(P.ren, 0, 0, 0, 90);
@@ -802,7 +956,7 @@ static MenuResult pauseMenu() {
                     break;
                 case M_CHEATS: cheatMenu(); break;
                 case M_RESET:
-                    retro_reset();
+                    coreContext(); retro_reset(); menuContext();
                     RW.reset();
                     toast("Game reset");
                     open = false;
@@ -982,6 +1136,14 @@ int main(int argc, char** argv) {
         P.aspect = P.av.geometry.aspect_ratio > 0 ? P.av.geometry.aspect_ratio
                                                   : (float)P.av.geometry.base_width / P.av.geometry.base_height;
         for (unsigned port = 0; port < 4; port++) retro_set_controller_port_device(port, RETRO_DEVICE_JOYPAD);
+        if (HW.on) {
+            std::string hwErr;
+            if (!hwStart(hwErr)) {
+                logLine("hardware rendering failed: %s", hwErr.c_str());
+                errorScreen(hwErr.empty() ? "Couldn't start the graphics for this emulator" : hwErr);
+                P.running = false;
+            }
+        }
         P.sampleRate = P.av.timing.sample_rate > 0 ? P.av.timing.sample_rate : 48000;
         SDL_AudioSpec want{}, have{};
         want.freq = (int)(P.sampleRate + 0.5);
@@ -1013,15 +1175,15 @@ int main(int argc, char** argv) {
             if (rewinding) {
                 // Step back and show that moment (no sound while rewinding).
                 if (RW.step()) {
-                    retro_run();
+                    runCore();
                     P.audioBuf.clear();
                     if (P.audio) SDL_ClearQueuedAudio(P.audio);
                 }
             } else {
                 int runs = fast ? 3 : 1;
                 for (int r = 0; r < runs; r++) {
-                    retro_run();
-                    RW.capture();
+                    runCore();
+                    if (G.hotkeys) RW.capture();  // no rewind history unless rewind is on
                     if (r < runs - 1) P.audioBuf.clear();  // fast-forward: keep one frame's sound
                 }
                 if (!P.audioBuf.empty()) {
@@ -1042,8 +1204,11 @@ int main(int argc, char** argv) {
         logLine("quitting");
         saveSram();
         saveState(-1);  // so a launcher can offer "continue where you left off"
+        coreContext();
+        if (HW.on && HW.cb.context_destroy) HW.cb.context_destroy();
         retro_unload_game();
         retro_deinit();
+        menuContext();
     }
 
     if (P.audio) SDL_CloseAudioDevice(P.audio);

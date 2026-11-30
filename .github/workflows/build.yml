@@ -20,6 +20,7 @@ jobs:
           - { name: mednafen_ngp,     repo: libretro/beetle-ngp-libretro,      dir: . }   # Neo Geo Pocket
           - { name: mednafen_wswan,   repo: libretro/beetle-wswan-libretro,    dir: . }   # WonderSwan
           - { name: stella2014,       repo: libretro/stella2014-libretro,      dir: . }   # Atari 2600
+          - { name: mupen64plus_next, repo: libretro/mupen64plus-libretro-nx,  dir: . }   # Nintendo 64 (GPU; experimental)
     steps:
       - uses: actions/checkout@v4
       - name: libretro.h

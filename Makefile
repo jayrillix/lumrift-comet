@@ -30,7 +30,8 @@ ASFLAGS  := -g $(ARCH)
 CFLAGS   += -D__STDC_CONSTANT_MACROS -DHAVE_LIBNX -DHAVE_ZLIB
 # Some cores carry their own copy of a libretro-common file; the first definition wins.
 LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--allow-multiple-definition
-LIBS     := $(CORE_LIB) `$(PREFIX)pkg-config --libs sdl2 SDL2_ttf` -lz -lnx -lstdc++ -lm
+# GPU cores draw with OpenGL (Mesa): EGL/GLES are already what SDL2 uses on the Switch.
+LIBS     := $(CORE_LIB) `$(PREFIX)pkg-config --libs sdl2 SDL2_ttf` -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lz -lnx -lstdc++ -lm
 LIBDIRS  := $(PORTLIBS) $(LIBNX)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
