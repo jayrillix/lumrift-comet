@@ -57,12 +57,19 @@ This first version draws games in software. Cores that need the GPU (N64, PSP, D
 
 ## Building
 
-Needs devkitPro (`devkitA64`, `libnx`, `switch-sdl2`, `switch-sdl2_ttf`) and `include/libretro.h`
+Needs devkitPro (`devkitA64`, `libnx`, `switch-sdl2`, `switch-sdl2_ttf`, `switch-curl`) and `include/libretro.h`
 from [libretro-common](https://github.com/libretro/RetroArch/tree/master/libretro-common/include):
 
 ```
 ./build-core.sh fceumm libretro/libretro-fceumm
 ```
+
+## RetroAchievements
+
+Comet earns [RetroAchievements](https://retroachievements.org) (softcore) through
+[rcheevos](https://github.com/RetroAchievements/rcheevos) (MIT), which `build-core.sh` downloads
+at its newest release. Sign in from Lumrift's Settings; Comet reads the saved token from
+`sdmc:/config/lumrift/retroachievements.ini`. The pause menu lists a game's achievements.
 
 ## License
 

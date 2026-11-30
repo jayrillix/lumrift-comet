@@ -14,8 +14,8 @@ TITLE     ?= Lumrift Comet ($(CORE))
 VERSION   ?= 0.1.0
 TARGET    := comet-$(CORE)
 BUILD     := build-$(CORE)
-SOURCES   := source lc
-INCLUDES  := include lc-include
+SOURCES   := source lc rc/src rc/src/rcheevos rc/src/rhash rc/src/rapi
+INCLUDES  := include lc-include rc/include rc/src
 APP_TITLE   := $(TITLE)
 APP_AUTHOR  := Jayrillix
 APP_VERSION := $(VERSION)
@@ -24,14 +24,15 @@ ICON        := icon.jpg
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS   := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) $(INCLUDE) -D__SWITCH__ \
             -DCOMET_CORE=\"$(CORE)\" -DCOMET_VERSION=\"$(VERSION)\" \
-            `$(PREFIX)pkg-config --cflags sdl2 SDL2_ttf`
+            -DRC_CLIENT_SUPPORTS_HASH -DRC_DISABLE_LUA \
+            `$(PREFIX)pkg-config --cflags sdl2 SDL2_ttf libcurl`
 CXXFLAGS := $(CFLAGS) -std=gnu++17 -fno-rtti -fno-exceptions
 ASFLAGS  := -g $(ARCH)
 CFLAGS   += -D__STDC_CONSTANT_MACROS -DHAVE_LIBNX -DHAVE_ZLIB
 # Some cores carry their own copy of a libretro-common file; the first definition wins.
 LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--allow-multiple-definition
 # GPU cores draw with OpenGL (Mesa): EGL/GLES are already what SDL2 uses on the Switch.
-LIBS     := $(CORE_LIB) `$(PREFIX)pkg-config --libs sdl2 SDL2_ttf` -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lz -lnx -lstdc++ -lm
+LIBS     := $(CORE_LIB) `$(PREFIX)pkg-config --libs sdl2 SDL2_ttf libcurl` -lEGL -lGLESv2 -lglapi -ldrm_nouveau -lz -lnx -lstdc++ -lm
 LIBDIRS  := $(PORTLIBS) $(LIBNX)
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "libretro.h"
+#include "achievements.h"
 
 #ifndef COMET_CORE
 #define COMET_CORE "core"
@@ -618,6 +619,8 @@ static bool envCb(unsigned cmd, void* data) {
         case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
         case RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO:
         case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
+            ra::setMemoryMap((const retro_memory_map*)data);
+            return true;
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
             return true;
         case RETRO_ENVIRONMENT_SET_MESSAGE: {
@@ -956,18 +959,85 @@ static void cheatMenu() {
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
 }
 
+// RetroAchievements pop-up: slides down from the top. Unlocks get the accent bar and stay longer.
+static struct { std::string title, detail; bool big = false; Uint32 start = 0, until = 0; } BANNER;
+
+static void drawBanner() {
+    Uint32 now = SDL_GetTicks();
+    if (now > BANNER.until) {
+        std::string t, d;
+        bool big;
+        if (!ra::popMessage(t, d, big)) return;
+        BANNER = {t, d, big, now, now + (big ? 5000u : 3500u)};
+    }
+    float in = std::min(1.f, (now - BANNER.start) / 250.f), out = std::min(1.f, (BANNER.until - now) / 250.f);
+    float k = std::min(in, out);
+    int tw = 0, th = 0, dw = 0, dh = 0;
+    TTF_SizeUTF8(P.font, BANNER.title.c_str(), &tw, &th);
+    if (!BANNER.detail.empty()) TTF_SizeUTF8(P.font, BANNER.detail.c_str(), &dw, &dh);
+    int w = std::min(W - 120, std::max(tw, dw) + 120), h = BANNER.detail.empty() ? 64 : 100;
+    int x = W / 2 - w / 2, y = (int)(-h + (h + 24) * k);
+    fill(x, y, w, h, C_PANEL);
+    fill(x, y, w, 4, BANNER.big ? C_ACCENT : C_DIM);
+    // a small trophy-like star on the left
+    fill(x + 30, y + h / 2 - 12, 24, 24, BANNER.big ? C_ACCENT : C_DIM);
+    fill(x + 36, y + h / 2 - 6, 12, 12, C_PANEL);
+    textClipped(P.font, BANNER.title, x + 76, y + 14, w - 100, C_TEXT);
+    if (!BANNER.detail.empty()) textClipped(P.font, BANNER.detail, x + 76, y + 54, w - 100, C_DIM);
+}
+
+static void achievementsMenu() {
+    std::vector<ra::Entry> list = ra::list();
+    int sel = 0, scroll = 0;
+    const int rows = 7, rowH = 66;
+    while (appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        int n = (int)list.size();
+        if (down & (HidNpadButton_B | HidNpadButton_A)) break;
+        if (n && (down & HidNpadButton_AnyUp)) sel = (sel + n - 1) % n;
+        if (n && (down & HidNpadButton_AnyDown)) sel = (sel + 1) % n;
+        if (n && (down & HidNpadButton_L)) sel = std::max(0, sel - rows);
+        if (n && (down & HidNpadButton_R)) sel = std::min(n - 1, sel + rows);
+        if (sel < scroll) scroll = sel;
+        if (sel >= scroll + rows) scroll = sel - rows + 1;
+        ra::idle();
+
+        drawGame();
+        fill(0, 0, W, H, {8, 4, 20, 110});
+        const int px = 150, pw = 980, ph = 150 + rows * rowH + 10, py = (H - ph) / 2 - 20;
+        drawPanel(px, py, pw, ph);
+        text(P.bigFont, "Achievements", px + 44, py + 28, C_TEXT);
+        text(P.font, ra::summary() + " unlocked  ·  RetroAchievements (softcore)", px + 46, py + 82, C_DIM);
+        for (int r = 0; r < rows && scroll + r < n; r++) {
+            int i = scroll + r, y = py + 132 + r * rowH;
+            const ra::Entry& e = list[i];
+            if (i == sel) fill(px + 30, y - 6, pw - 60, rowH - 6, C_HILITE);
+            fill(px + 48, y + 8, 18, 18, e.unlocked ? C_ACCENT : C_DIM);
+            if (!e.unlocked) fill(px + 52, y + 12, 10, 10, i == sel ? C_HILITE : C_PANEL);
+            textClipped(P.font, e.title, px + 82, y - 2, pw - 260, e.unlocked ? C_TEXT : C_DIM);
+            textClipped(P.font, e.description, px + 82, y + 28, pw - 140, C_DIM);
+            textRight(P.font, std::to_string(e.points), px + pw - 50, y - 2, e.unlocked ? C_TEXT : C_DIM);
+        }
+        text(P.font, "B  Back       L R  Page", W / 2, py + ph + 18, C_TEXT, true);
+        SDL_RenderPresent(P.ren);
+    }
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
+}
+
 static MenuResult pauseMenu() {
     if (P.audio) SDL_PauseAudioDevice(P.audio, 1);
     static int slot = 0;
     int sel = 0;
     MenuResult result = MENU_RESUME;
     bool open = true;
-    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_CHEATS, M_CONTROLS, M_RESET, M_QUIT, M_COUNT };
+    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_RESET, M_QUIT, M_COUNT };
     // Wait for the menu combo to be released so it doesn't act straight away.
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
     while (open && appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
+        ra::idle();
         if (down & HidNpadButton_AnyUp) sel = (sel + M_COUNT - 1) % M_COUNT;
         if (down & HidNpadButton_AnyDown) sel = (sel + 1) % M_COUNT;
         bool left = down & HidNpadButton_AnyLeft, right = down & HidNpadButton_AnyRight, a = down & HidNpadButton_A;
@@ -995,12 +1065,18 @@ static MenuResult pauseMenu() {
                 case M_LOAD:
                     toast(loadState(slot) ? "Loaded slot %d" : "Nothing saved in slot %d", slot);
                     RW.reset();
+                    ra::reset();
                     open = false;
                     break;
                 case M_CHEATS: cheatMenu(); break;
+                case M_ACHIEVEMENTS:
+                    if (ra::active()) achievementsMenu();
+                    else toast("Sign in to RetroAchievements in Lumrift's Settings");
+                    break;
                 case M_RESET:
                     coreContext(); retro_reset(); menuContext();
                     RW.reset();
+                    ra::reset();
                     toast("Game reset");
                     open = false;
                     break;
@@ -1029,8 +1105,9 @@ static MenuResult pauseMenu() {
         vals[M_SIZE] = SIZE_NAMES[G.size];
         vals[M_CHEATS] = CHEATS.empty() ? "None" : on ? std::to_string(on) + " on" : std::to_string(CHEATS.size());
         vals[M_CONTROLS] = G.swapAB ? "A and B swapped" : "Default";
+        vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
         const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", "Rewind (ZL) and fast-forward (ZR)",
-                                       "Screen", "Size", "Cheats & GameShark", "Controls", "Reset game", "Quit to Lumrift"};
+                                       "Screen", "Size", "Cheats & GameShark", "Achievements", "Controls", "Reset game", "Quit to Lumrift"};
         for (int i = 0; i < M_COUNT; i++) {
             int y = py + 122 + i * rowH;
             if (i == sel) fill(px + 30, y - 5, pw - 60, rowH - 4, C_HILITE);
@@ -1039,6 +1116,7 @@ static MenuResult pauseMenu() {
         }
         text(P.font, "B  Resume       A  Select", W / 2, py + ph + 16, C_TEXT, true);
         drawToast();
+        drawBanner();
         SDL_RenderPresent(P.ren);
     }
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus)))
@@ -1081,10 +1159,13 @@ static bool openFonts() {
     return P.font && P.bigFont;
 }
 
+static std::string g_gameExt;  // the real file type, also for zipped games
+
 static std::string loadGame(const std::string& path) {
     retro_game_info gi{};
     gi.path = path.c_str();
     std::string ext = extOf(path);
+    g_gameExt = ext;
     std::string valid = P.sys.valid_extensions ? P.sys.valid_extensions : "";
     bool coreTakesZip = ("|" + valid + "|").find("|zip|") != std::string::npos;
     if (!P.sys.need_fullpath || (ext == "zip" && !coreTakesZip)) {
@@ -1093,6 +1174,7 @@ static std::string loadGame(const std::string& path) {
             std::vector<uint8_t> inner;
             std::string name;
             if (!unzipFirst(P.gameData, inner, name)) return "Can't open the zip file";
+            g_gameExt = extOf(name);
             P.gameData.swap(inner);
             if (P.sys.need_fullpath) {  // the core wants a real file: unpack next to our data
                 std::string tmp = std::string(ROOT) + "/tmp/" + name.substr(name.find_last_of('/') + 1);
@@ -1202,6 +1284,7 @@ int main(int argc, char** argv) {
         loadGameSettings();
         loadCheats();
         toast("Press + and \xe2\x88\x92 together for the menu");
+        ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
 
         Uint32 lastSave = SDL_GetTicks();
         while (P.running && appletMainLoop()) {
@@ -1242,6 +1325,7 @@ int main(int argc, char** argv) {
                 int runs = fast ? 3 : 1;
                 for (int r = 0; r < runs; r++) {
                     runCore();
+                    ra::frame();
                     if (G.hotkeys) RW.capture();  // no rewind history unless rewind is on
                     if (r < runs - 1) P.audioBuf.clear();  // fast-forward: keep one frame's sound
                 }
@@ -1252,6 +1336,7 @@ int main(int argc, char** argv) {
             }
             drawGame();
             drawToast();
+            drawBanner();
             SDL_RenderPresent(P.ren);
             static int frames = 0;
             if (++frames == 1 || frames == 60 || frames == 600) logLine("frame %d shown (%dx%d)", frames, lastW, lastH);
@@ -1263,6 +1348,7 @@ int main(int argc, char** argv) {
         logLine("quitting");
         saveSram();
         saveState(-1);  // so a launcher can offer "continue where you left off"
+        ra::shutdown();
         coreContext();
         if (HW.on && HW.cb.context_destroy) HW.cb.context_destroy();
         retro_unload_game();
