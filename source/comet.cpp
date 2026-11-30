@@ -875,10 +875,15 @@ static void drawToast() {
 // --- pause menu ------------------------------------------------------------------------------
 enum MenuResult { MENU_RESUME, MENU_QUIT };
 
-static uint64_t readButtons(uint64_t* downOut) {
-    padUpdate(&P.pads[0]);
-    if (downOut) *downOut = padGetButtonsDown(&P.pads[0]);
-    return padGetButtons(&P.pads[0]);
+static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
+    uint64_t held = 0, down = 0;
+    for (int i = 0; i < 4; i++) {
+        padUpdate(&P.pads[i]);
+        held |= padGetButtons(&P.pads[i]);
+        down |= padGetButtonsDown(&P.pads[i]);
+    }
+    if (downOut) *downOut = down;
+    return held;
 }
 
 // Lumrift's look: deep purple panel with an accent line on top, the game and emulator names,
@@ -1205,6 +1210,19 @@ int main(int argc, char** argv) {
                 P.held[i] = padGetButtons(&P.pads[i]);
                 P.sticks[i][0] = padGetStickPos(&P.pads[i], 0);
                 P.sticks[i][1] = padGetStickPos(&P.pads[i], 1);
+            }
+            // Player 1 is whichever controller is actually in use: when the Switch has put the
+            // Pro Controller (or a pair of Joy-Cons) in a later slot, its input still reaches the game.
+            if (!padIsConnected(&P.pads[0])) {
+                for (int i = 1; i < 4; i++)
+                    if (padIsConnected(&P.pads[i])) {
+                        P.held[0] = P.held[i];
+                        P.sticks[0][0] = P.sticks[i][0];
+                        P.sticks[0][1] = P.sticks[i][1];
+                        P.held[i] = 0;
+                        P.sticks[i][0] = P.sticks[i][1] = HidAnalogStickState{};
+                        break;
+                    }
             }
             uint64_t combo = HidNpadButton_Plus | HidNpadButton_Minus;
             if ((P.held[0] & combo) == combo) {
