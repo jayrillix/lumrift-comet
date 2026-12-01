@@ -23,6 +23,26 @@ jobs:
           - { name: mupen64plus_next, repo: libretro/mupen64plus-libretro-nx,  dir: . }   # Nintendo 64 (GPU; experimental)
           - { name: ppsspp,           repo: hrydgard/ppsspp,                   dir: libretro }   # PSP (GPU; experimental)
           - { name: flycast,          repo: flyinghead/flycast,                dir: ., cmake: "-DLIBRETRO=ON" }  # Dreamcast (GPU; experimental)
+          # added in Lumrift 0.13
+          - { name: pokemini,            repo: libretro/PokeMini,                  dir: . }   # Pokemon Mini
+          - { name: gearcoleco,          repo: drhelius/Gearcoleco,                dir: platforms/libretro }  # ColecoVision
+          - { name: freeintv,            repo: libretro/FreeIntv,                  dir: . }   # Intellivision
+          - { name: vecx,                repo: libretro/libretro-vecx,             dir: . }   # Vectrex
+          - { name: o2em,                repo: libretro/libretro-o2em,             dir: . }   # Odyssey2 / Videopac
+          - { name: a5200,               repo: libretro/a5200,                     dir: . }   # Atari 5200
+          - { name: atari800,            repo: libretro/libretro-atari800,         dir: . }   # Atari 8-bit computers
+          - { name: virtualjaguar,       repo: libretro/virtualjaguar-libretro,    dir: . }   # Atari Jaguar
+          - { name: neocd,               repo: libretro/neocd_libretro,            dir: . }   # Neo Geo CD
+          - { name: mednafen_supergrafx, repo: libretro/beetle-supergrafx-libretro, dir: . }  # PC Engine SuperGrafx
+          - { name: bluemsx,             repo: libretro/blueMSX-libretro,          dir: . }   # MSX / MSX2
+          - { name: puae,                repo: libretro/libretro-uae,              dir: . }   # Amiga
+          - { name: fuse,                repo: libretro/fuse-libretro,             dir: . }   # ZX Spectrum
+          - { name: cap32,               repo: libretro/libretro-cap32,            dir: . }   # Amstrad CPC
+          - { name: px68k,               repo: libretro/px68k-libretro,            dir: . }   # Sharp X68000
+          - { name: retro8,              repo: Jakz/retro8,                        dir: . }   # PICO-8
+          - { name: prboom,              repo: libretro/libretro-prboom,           dir: . }   # Doom
+          - { name: tyrquake,            repo: libretro/tyrquake,                  dir: . }   # Quake
+          - { name: nxengine,            repo: libretro/nxengine-libretro,         dir: . }   # Cave Story
     steps:
       - uses: actions/checkout@v4
       - name: libretro.h
