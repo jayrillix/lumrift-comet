@@ -27,7 +27,7 @@ jobs:
           - { name: pokemini,            repo: libretro/PokeMini,                  dir: . }   # Pokemon Mini
           - { name: gearcoleco,          repo: drhelius/Gearcoleco,                dir: platforms/libretro }  # ColecoVision
           - { name: freeintv,            repo: libretro/FreeIntv,                  dir: . }   # Intellivision
-          - { name: vecx,                repo: libretro/libretro-vecx,             dir: . }   # Vectrex
+          - { name: vecx,                repo: libretro/libretro-vecx,             dir: ., make: "HAS_GPU=0" }   # Vectrex (software renderer)
           - { name: o2em,                repo: libretro/libretro-o2em,             dir: . }   # Odyssey2 / Videopac
           - { name: a5200,               repo: libretro/a5200,                     dir: . }   # Atari 5200
           - { name: atari800,            repo: libretro/libretro-atari800,         dir: . }   # Atari 8-bit computers
@@ -50,7 +50,7 @@ jobs:
       - name: Build
         env:
           CORE_CMAKE: ${{ matrix.cmake }}
-        run: bash build-core.sh "${{ matrix.name }}" "${{ matrix.repo }}" "${{ matrix.dir }}"
+        run: bash build-core.sh "${{ matrix.name }}" "${{ matrix.repo }}" "${{ matrix.dir }}" "${{ matrix.make }}"
       - name: Core source (GPL)
         if: success()
         run: |

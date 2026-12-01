@@ -64,5 +64,27 @@ lib=$(find . -name "*_libretro_libnx.a" | head -n 1)
 cp "$lib" "$root/core-$name.a"
 cd "$root"
 
-make CORE="$name" CORE_LIB="$root/core-$name.a" -j"$(nproc)" > /tmp/comet.log 2>&1 || fail "Comet link failed" /tmp/comet.log
-ls -la "comet-$name.nro"
+# Link. Some cores need more libretro-common helpers than the default set (zip reading, MD5,
+# networking...): find the files that define what's missing, add them, and try again.
+for attempt in 1 2 3 4 5; do
+    if make CORE="$name" CORE_LIB="$root/core-$name.a" -j"$(nproc)" > /tmp/comet.log 2>&1; then
+        ls -la "comet-$name.nro"
+        exit 0
+    fi
+    missing=$(grep -o "undefined reference to \`[A-Za-z0-9_]*'" /tmp/comet.log | sed "s/.*\`//; s/'//" | sort -u)
+    [ -z "$missing" ] && break
+    added=0
+    for sym in $missing; do
+        f=$(grep -rlE "^[A-Za-z_].*[ *]$sym\s*\(" lc-src --include=*.c | grep -v -e test -e samples | head -n 1)
+        [ -n "$f" ] || continue
+        base=$(basename "$f")
+        if [ ! -f "lc/$base" ]; then
+            cp "$f" lc/
+            cp "$(dirname "$f")"/*.h lc/ 2>/dev/null || true
+            echo "attempt $attempt: added ${f#lc-src/} (for $sym)"
+            added=1
+        fi
+    done
+    [ $added = 0 ] && break
+done
+fail "Comet link failed" /tmp/comet.log
