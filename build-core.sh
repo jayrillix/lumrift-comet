@@ -71,11 +71,11 @@ for attempt in 1 2 3 4 5; do
         ls -la "comet-$name.nro"
         exit 0
     fi
-    missing=$(grep -o "undefined reference to \`[A-Za-z0-9_]*'" /tmp/comet.log | sed "s/.*\`//; s/'//" | sort -u)
+    missing=$(grep -o "undefined reference to \`[A-Za-z0-9_]*'" /tmp/comet.log | sed "s/.*\`//; s/'//" | sort -u || true)
     [ -z "$missing" ] && break
     added=0
     for sym in $missing; do
-        f=$(grep -rlE "^[A-Za-z_].*[ *]$sym\s*\(" lc-src --include=*.c | grep -v -e test -e samples | head -n 1)
+        f=$(grep -rlE "^[A-Za-z_].*[ *]$sym\s*\(" lc-src --include=*.c | grep -v -e test -e samples | head -n 1 || true)
         [ -n "$f" ] || continue
         base=$(basename "$f")
         if [ ! -f "lc/$base" ]; then
