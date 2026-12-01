@@ -75,12 +75,16 @@ for attempt in 1 2 3 4 5; do
     [ -z "$missing" ] && break
     added=0
     for sym in $missing; do
-        f=$(grep -rlE "^[A-Za-z_].*[ *]$sym\s*\(" lc-src --include=*.c | grep -v -e test -e samples | head -n 1 || true)
+        # a function or a variable (zlib_backend) defined at the top level of a file
+        f=$(grep -rnE "^[A-Za-z_][^;]*[ *]$sym\s*(\(|=|\[)" lc-src --include=*.c | grep -v -e "^[^:]*:[0-9]*:extern" \
+            | grep -v -e test -e samples | head -n 1 | cut -d: -f1 || true)
         [ -n "$f" ] || continue
-        base=$(basename "$f")
+        # lc_ prefix: a file named like one of Comet's own (md5.c in RetroAchievements) would
+        # otherwise build to the same object file and replace it.
+        base="lc_$(basename "$f")"
         if [ ! -f "lc/$base" ]; then
-            cp "$f" lc/
-            cp "$(dirname "$f")"/*.h lc/ 2>/dev/null || true
+            cp "$f" "lc/$base"
+            cp "$(dirname "$f")"/*.h "$(dirname "$f")"/*.inc lc/ 2>/dev/null || true
             echo "attempt $attempt: added ${f#lc-src/} (for $sym)"
             added=1
         fi
