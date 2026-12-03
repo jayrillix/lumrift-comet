@@ -70,7 +70,7 @@ It uses the same pause menu, save states, rewind, cheats and RetroAchievements a
 and keeps its files in Lumrift's folder (`Documents\Lumrift\config\lumrift-comet`).
 Controllers map like the Switch's by position (an Xbox pad's bottom button is the Switch's B);
 **Start + Back** (or the Xbox button, or **Esc**) opens the menu. The keyboard works for player 1.
-Cores that need the GPU aren't supported on PC yet.
+Cores that draw with the GPU (N64, PSP, Dreamcast and others) use OpenGL, as on the Switch.
 
 Build it with MSYS2 (UCRT64: `gcc`, `pkgconf`, `SDL2`, `SDL2_ttf`, `curl`, `zlib`) after putting
 `include/libretro.h` and [rcheevos](https://github.com/RetroAchievements/rcheevos) in `rc/`:

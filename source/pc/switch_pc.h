@@ -11,7 +11,6 @@
 typedef uint64_t u64;
 typedef uint32_t u32;
 typedef uint32_t Result;
-typedef unsigned int GLuint;  // Comet's GPU path isn't used on PC yet; this keeps its fields compiling
 #define R_SUCCEEDED(r) ((r) == 0)
 
 // The Switch's button bits (same values as libnx), so Comet's code reads the same on both.

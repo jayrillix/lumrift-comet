@@ -17,6 +17,7 @@
 #include <dirent.h>
 #ifdef COMET_PC
 #include "pc/switch_pc.h"
+#include "pc/gl_pc.h"
 #else
 #include <GLES2/gl2.h>
 #include <switch.h>
@@ -300,11 +301,6 @@ static retro_proc_address_t hwProc(const char* sym) { return (retro_proc_address
 static void coreContext() { if (HW.on && HW.coreCtx) SDL_GL_MakeCurrent(P.win, HW.coreCtx); }
 static void menuContext() { if (HW.on && HW.sdlCtx) SDL_GL_MakeCurrent(P.win, HW.sdlCtx); }
 
-#ifdef COMET_PC
-// PC: GPU cores aren't offered yet (SET_HW_RENDER says no), so these never run.
-static bool hwStart(std::string& err) { err = "This emulator needs GPU support, which Comet for PC doesn't have yet"; return false; }
-static void hwFrameDone(unsigned, unsigned) {}
-#else
 static bool hwStart(std::string& err) {
     HW.sdlCtx = SDL_GL_GetCurrentContext();
     const retro_hw_render_callback& cb = HW.cb;
@@ -332,6 +328,15 @@ static bool hwStart(std::string& err) {
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
             break;
     }
+#ifdef COMET_PC
+    // A PC driver gives desktop OpenGL: cores asking for OpenGL ES get a compatibility context.
+    if (cb.context_type == RETRO_HW_CONTEXT_OPENGLES2 || cb.context_type == RETRO_HW_CONTEXT_OPENGLES3 ||
+        cb.context_type == RETRO_HW_CONTEXT_OPENGLES_VERSION) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    }
+#endif
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
     HW.coreCtx = SDL_GL_CreateContext(P.win);
     if (!HW.coreCtx) {
@@ -340,6 +345,13 @@ static bool hwStart(std::string& err) {
         return false;
     }
     SDL_GL_MakeCurrent(P.win, HW.coreCtx);
+#ifdef COMET_PC
+    if (!pcGLLoad()) {
+        err = "This PC's graphics driver is missing OpenGL features this emulator needs";
+        SDL_GL_MakeCurrent(P.win, HW.sdlCtx);
+        return false;
+    }
+#endif
     HW.w = std::clamp((int)std::max(P.av.geometry.max_width, P.av.geometry.base_width), 320, 1920);
     HW.h = std::clamp((int)std::max(P.av.geometry.max_height, P.av.geometry.base_height), 240, 1080);
     glGenFramebuffers(1, &HW.fbo);
@@ -387,7 +399,6 @@ static void hwFrameDone(unsigned w, unsigned h) {
     HW.frameH = h;
     HW.fresh = true;
 }
-#endif
 
 // With the menu's context current again: hand the frame to the texture that gets drawn.
 static void hwPresent() {
@@ -673,9 +684,6 @@ static bool envCb(unsigned cmd, void* data) {
         }
 #endif
         case RETRO_ENVIRONMENT_SET_HW_RENDER: {
-#ifdef COMET_PC
-            return false;  // software-drawn cores only on PC for now
-#endif
             retro_hw_render_callback* cb = (retro_hw_render_callback*)data;
             if (cb->context_type != RETRO_HW_CONTEXT_OPENGL && cb->context_type != RETRO_HW_CONTEXT_OPENGL_CORE &&
                 cb->context_type != RETRO_HW_CONTEXT_OPENGLES2 && cb->context_type != RETRO_HW_CONTEXT_OPENGLES3 &&
@@ -1323,8 +1331,10 @@ int main(int argc, char** argv) {
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO);
     TTF_Init();
 #ifdef COMET_PC
-    // Full screen at the desktop's size; Comet still lays everything out at 1280x720.
+    // Full screen at the desktop's size; Comet still lays everything out at 1280x720. OpenGL
+    // draws it, so GPU cores can render into the same window.
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
     P.win = SDL_CreateWindow("Lumrift Comet", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W, H,
                              getenv("COMET_WINDOWED") ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
     P.ren = SDL_CreateRenderer(P.win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
@@ -1489,7 +1499,13 @@ int main(int argc, char** argv) {
             paceFrame();
 #endif
             static int frames = 0;
-            if (++frames == 1 || frames == 60 || frames == 600) logLine("frame %d shown (%dx%d)", frames, lastW, lastH);
+            if (++frames == 1 || frames == 60 || frames == 600) {
+                logLine("frame %d shown (%dx%d)", frames, lastW, lastH);
+                if (HW.on && getenv("COMET_DEBUG") && !HW.px.empty() && lastW && lastH) {  // testing: the frame's middle pixel
+                    const uint8_t* m = &HW.px[((size_t)(lastH / 2) * lastW + lastW / 2) * 4];
+                    logLine("middle pixel %02x%02x%02x", m[0], m[1], m[2]);
+                }
+            }
             if (SDL_GetTicks() - lastSave > 10000) {  // keep in-game saves safe even if the Switch is turned off
                 saveSram();
                 lastSave = SDL_GetTicks();
