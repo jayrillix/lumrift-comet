@@ -125,6 +125,57 @@ bool coreLoad(const std::string& pathIn, std::string& err) {
     return ok;
 }
 
+// --- keyboard (computer systems) --------------------------------------------------------------
+// libretro's key codes are SDL 1.2's: ASCII keys match SDL2's key codes, the rest are listed.
+void (*g_pcKeyEvent)(bool, unsigned, uint32_t, uint16_t) = nullptr;
+
+static const struct { unsigned rk; SDL_Scancode sc; } SPECIAL[] = {
+    {RETROK_UP, SDL_SCANCODE_UP}, {RETROK_DOWN, SDL_SCANCODE_DOWN}, {RETROK_LEFT, SDL_SCANCODE_LEFT},
+    {RETROK_RIGHT, SDL_SCANCODE_RIGHT}, {RETROK_INSERT, SDL_SCANCODE_INSERT}, {RETROK_HOME, SDL_SCANCODE_HOME},
+    {RETROK_END, SDL_SCANCODE_END}, {RETROK_PAGEUP, SDL_SCANCODE_PAGEUP}, {RETROK_PAGEDOWN, SDL_SCANCODE_PAGEDOWN},
+    {RETROK_DELETE, SDL_SCANCODE_DELETE}, {RETROK_RSHIFT, SDL_SCANCODE_RSHIFT}, {RETROK_LSHIFT, SDL_SCANCODE_LSHIFT},
+    {RETROK_RCTRL, SDL_SCANCODE_RCTRL}, {RETROK_LCTRL, SDL_SCANCODE_LCTRL}, {RETROK_RALT, SDL_SCANCODE_RALT},
+    {RETROK_LALT, SDL_SCANCODE_LALT}, {RETROK_CAPSLOCK, SDL_SCANCODE_CAPSLOCK}, {RETROK_KP_ENTER, SDL_SCANCODE_KP_ENTER},
+    {RETROK_KP_PLUS, SDL_SCANCODE_KP_PLUS}, {RETROK_KP_MINUS, SDL_SCANCODE_KP_MINUS},
+    {RETROK_KP_MULTIPLY, SDL_SCANCODE_KP_MULTIPLY}, {RETROK_KP_DIVIDE, SDL_SCANCODE_KP_DIVIDE},
+    {RETROK_KP_PERIOD, SDL_SCANCODE_KP_PERIOD},
+};
+
+static SDL_Scancode scanFor(unsigned rk) {
+    if (rk >= RETROK_F1 && rk <= RETROK_F12) return (SDL_Scancode)(SDL_SCANCODE_F1 + (rk - RETROK_F1));
+    if (rk >= RETROK_KP0 && rk <= RETROK_KP9)
+        return rk == RETROK_KP0 ? SDL_SCANCODE_KP_0 : (SDL_Scancode)(SDL_SCANCODE_KP_1 + (rk - RETROK_KP1));
+    for (auto& s : SPECIAL)
+        if (s.rk == rk) return s.sc;
+    if (rk > 0 && rk < 128) return SDL_GetScancodeFromKey((SDL_Keycode)rk);
+    return SDL_SCANCODE_UNKNOWN;
+}
+
+bool pcKeyHeld(unsigned rk) {
+    SDL_Scancode sc = scanFor(rk);
+    return sc != SDL_SCANCODE_UNKNOWN && SDL_GetKeyboardState(nullptr)[sc];
+}
+
+static unsigned retroKeyFor(const SDL_Keysym& k) {
+    if (k.sym > 0 && k.sym < 128) return (unsigned)k.sym;
+    for (unsigned rk = RETROK_F1; rk <= RETROK_F12; rk++)
+        if (scanFor(rk) == k.scancode) return rk;
+    for (unsigned rk = RETROK_KP0; rk <= RETROK_KP9; rk++)
+        if (scanFor(rk) == k.scancode) return rk;
+    for (auto& s : SPECIAL)
+        if (s.sc == k.scancode) return s.rk;
+    return RETROK_UNKNOWN;
+}
+
+static uint16_t retroMods(Uint16 m) {
+    uint16_t r = 0;
+    if (m & KMOD_SHIFT) r |= RETROKMOD_SHIFT;
+    if (m & KMOD_CTRL) r |= RETROKMOD_CTRL;
+    if (m & KMOD_ALT) r |= RETROKMOD_ALT;
+    if (m & KMOD_CAPS) r |= RETROKMOD_CAPSLOCK;
+    return r;
+}
+
 // --- controllers -----------------------------------------------------------------------------
 // Xbox-style pads by position: the bottom face button is the Switch's B, the right one its A, the
 // left one Y and the top one X, so games get the same buttons as on the Switch.
@@ -163,6 +214,15 @@ bool appletMainLoop() {
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) g_quit = true;
         else if (e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED) openPads();
+        else if ((e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) && g_pcKeyEvent && !e.key.repeat) {
+            unsigned rk = retroKeyFor(e.key.keysym);
+            uint32_t ch = 0;
+            if (e.type == SDL_KEYDOWN && e.key.keysym.sym >= 32 && e.key.keysym.sym < 127) {
+                ch = (uint32_t)e.key.keysym.sym;
+                if ((e.key.keysym.mod & KMOD_SHIFT) && ch >= 'a' && ch <= 'z') ch -= 32;
+            }
+            if (rk != RETROK_UNKNOWN) g_pcKeyEvent(e.type == SDL_KEYDOWN, rk, ch, retroMods(e.key.keysym.mod));
+        }
     }
     return !g_quit;
 }

@@ -74,6 +74,11 @@ inline Result envSetNextLoad(const char*, const char*) { return 0; }
 inline Result socketInitializeDefault() { return 0; }
 inline void socketExit() {}
 
+// The keyboard for computer systems (Amiga, MSX, ZX Spectrum...): libretro key codes.
+bool pcKeyHeld(unsigned retroKey);
+// Called for every key press and release (cores that take typed keys through a callback).
+extern void (*g_pcKeyEvent)(bool down, unsigned retroKey, uint32_t character, uint16_t mods);
+
 // Lumrift's folder (Documents\Lumrift, or wherever Lumrift is portable): "sdmc:/" paths point here.
 std::string pcBase();
 std::string sdPath(const std::string& p);

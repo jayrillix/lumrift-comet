@@ -514,6 +514,9 @@ static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsi
             if (b.id == id) return (h & b.nx) ? 1 : 0;
         return 0;
     }
+#ifdef COMET_PC
+    if (device == RETRO_DEVICE_KEYBOARD) return port == 0 && pcKeyHeld(id) ? 1 : 0;  // computer systems
+#endif
     if (device == RETRO_DEVICE_ANALOG) {
         if (index == RETRO_DEVICE_INDEX_ANALOG_BUTTON) {
             for (auto& b : BUTTONS)
@@ -659,6 +662,16 @@ static bool envCb(unsigned cmd, void* data) {
         case RETRO_ENVIRONMENT_SHUTDOWN:
             P.running = false;
             return true;
+#ifdef COMET_PC
+        case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK: {  // typed keys for computer systems
+            static retro_keyboard_event_t kb = nullptr;
+            const retro_keyboard_callback* k = (const retro_keyboard_callback*)data;
+            kb = k ? k->callback : nullptr;
+            if (kb) g_pcKeyEvent = [](bool down, unsigned key, uint32_t ch, uint16_t mods) { kb(down, key, ch, mods); };
+            else g_pcKeyEvent = nullptr;
+            return true;
+        }
+#endif
         case RETRO_ENVIRONMENT_SET_HW_RENDER: {
 #ifdef COMET_PC
             return false;  // software-drawn cores only on PC for now
