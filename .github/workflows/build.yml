@@ -65,8 +65,58 @@ jobs:
             comet-${{ matrix.name }}-core-source.tar.gz
           retention-days: 14
 
+  # Comet for PC (Windows): one comet.exe that loads the libretro core it's given (-L), built with
+  # MSYS2. Lumrift Milky Way installs it from the Store and downloads each core from libretro's
+  # own buildbot, so no core is built or shipped here.
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf make git zip unzip
+            mingw-w64-ucrt-x86_64-SDL2 mingw-w64-ucrt-x86_64-SDL2_ttf mingw-w64-ucrt-x86_64-curl mingw-w64-ucrt-x86_64-zlib
+      - name: libretro.h and rcheevos
+        run: |
+          mkdir -p include
+          curl -fsSL -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
+          tag=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/RetroAchievements/rcheevos 'v*' | head -n 1 | sed 's|.*refs/tags/||')
+          git clone -q --depth 1 --branch "$tag" https://github.com/RetroAchievements/rcheevos rc
+          echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt
+      - name: Build comet.exe
+        run: |
+          make -f Makefile.pc -j4 2> build.log || { grep -n -m 40 -E "error|undefined reference" build.log; exit 1; }
+          ls -la comet.exe
+      - name: Package
+        run: |
+          out=lumrift-comet; mkdir -p $out/cores
+          cp comet.exe LICENSE $out/
+          cp README-PC.txt $out/README.txt
+          cp rc/LICENSE $out/LICENSE-rcheevos.txt 2>/dev/null || true
+          for d in $(ldd comet.exe | grep -i ucrt64 | awk '{print $3}'); do cp "$d" $out/; done
+          # MSYS2's SDL2 is sdl2-compat (on SDL3); ship the SDL project's own SDL2, as Lumrift does.
+          v=2.32.10
+          curl -fsSL -o sdl2.zip "https://github.com/libsdl-org/SDL/releases/download/release-$v/SDL2-$v-win32-x64.zip"
+          unzip -o -q sdl2.zip SDL2.dll -d sdl2real
+          test "$(stat -c %s sdl2real/SDL2.dll)" -gt 1000000
+          cp sdl2real/SDL2.dll $out/SDL2.dll
+          rm -f $out/SDL3.dll
+          ls -la $out
+          zip -qr lumrift-comet-windows.zip $out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comet-windows
+          path: lumrift-comet-windows.zip
+          retention-days: 14
+
   release:
-    needs: comet
+    needs: [comet, windows]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -88,6 +138,7 @@ jobs:
             echo "Automatic build of ${GITHUB_SHA::7}."
             echo
             echo "Each comet-<core>.nro is Lumrift Comet built with one libretro core. Lumrift installs these for you;"
+            echo "lumrift-comet-windows.zip is Comet for PC, which Lumrift Milky Way installs from its Store."
             echo "to run one by hand, start it with a game path. Source for Comet and for every core is attached,"
             echo "as the GPL requires (each core's exact commit is in its .source.txt)."
           } > notes.md

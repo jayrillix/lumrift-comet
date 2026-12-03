@@ -1,6 +1,6 @@
 # Lumrift Comet
 
-Lumrift Comet is a small, open-source game player for Nintendo Switch homebrew. Each
+Lumrift Comet is a small, open-source game player for Nintendo Switch homebrew and Windows. Each
 `comet-<core>.nro` is Comet built together with one [libretro](https://www.libretro.com/) emulator
 core. A launcher such as [Lumrift](https://lumrift.com) starts it with a game; Comet runs the game
 with its own pause menu and, when you quit, goes straight back to the launcher.
@@ -54,6 +54,30 @@ Every emulator belongs to its own authors and keeps its own license. Builds are 
 exact source of Comet and of each core.
 
 This first version draws games in software. Cores that need the GPU (N64, PSP, Dreamcast) come next.
+
+## Comet for PC (Windows)
+
+`lumrift-comet-windows.zip` is Comet for Windows: one `comet.exe` that loads the emulator core it's
+given, so it works with libretro's own Windows cores (`<core>_libretro.dll`).
+[Lumrift Milky Way](https://lumrift.com) installs it from its Store along with the cores your
+systems need, from [libretro's buildbot](https://buildbot.libretro.com/nightly/windows/x86_64/latest/).
+
+```
+comet.exe -L "<core>_libretro.dll" "<game path>"
+```
+
+It uses the same pause menu, save states, rewind, cheats and RetroAchievements as on the Switch,
+and keeps its files in Lumrift's folder (`Documents\Lumrift\config\lumrift-comet`).
+Controllers map like the Switch's by position (an Xbox pad's bottom button is the Switch's B);
+**Start + Back** (or the Xbox button, or **Esc**) opens the menu. The keyboard works for player 1.
+Cores that need the GPU aren't supported on PC yet.
+
+Build it with MSYS2 (UCRT64: `gcc`, `pkgconf`, `SDL2`, `SDL2_ttf`, `curl`, `zlib`) after putting
+`include/libretro.h` and [rcheevos](https://github.com/RetroAchievements/rcheevos) in `rc/`:
+
+```
+make -f Makefile.pc
+```
 
 ## Building
 

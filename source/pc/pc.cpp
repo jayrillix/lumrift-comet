@@ -1,0 +1,227 @@
+// Lumrift Comet on PC: controllers, keyboard, the Lumrift folder and loading the core.
+// SPDX-License-Identifier: MIT
+#include "libretro.h"
+#include "switch_pc.h"
+#include "core_dl.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
+
+CoreFns CORE{};
+const char* g_coreName = "core";
+static std::string g_coreNameStore;
+
+// --- folders ---------------------------------------------------------------------------------
+// Comet lives in <Lumrift>/emulators/comet/, so Lumrift's folder is two levels up. A
+// LUMRIFT_DIR environment variable overrides it (handy for testing).
+static std::string exeDir() {
+#ifdef _WIN32
+    char buf[MAX_PATH * 2] = "";
+    GetModuleFileNameA(nullptr, buf, sizeof buf);
+    std::string p = buf;
+#else
+    char buf[4096] = "";
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    std::string p = n > 0 ? std::string(buf, n) : ".";
+#endif
+    std::replace(p.begin(), p.end(), '\\', '/');
+    size_t s = p.find_last_of('/');
+    return s == std::string::npos ? "." : p.substr(0, s);
+}
+
+std::string pcBase() {
+    static std::string base;
+    if (!base.empty()) return base;
+    if (const char* env = getenv("LUMRIFT_DIR"); env && *env) {
+        base = env;
+    } else {
+        std::string d = exeDir();
+        for (int up = 0; up < 2; up++) {
+            size_t s = d.find_last_of('/');
+            if (s != std::string::npos && s > 2) d = d.substr(0, s);
+        }
+        base = d;
+    }
+    std::replace(base.begin(), base.end(), '\\', '/');
+    while (base.size() > 3 && base.back() == '/') base.pop_back();
+    return base;
+}
+
+std::string sdPath(const std::string& p) {
+    if (p.compare(0, 6, "sdmc:/") == 0) return pcBase() + "/" + p.substr(6);
+    return p;
+}
+
+// --- the core --------------------------------------------------------------------------------
+bool coreLoad(const std::string& pathIn, std::string& err) {
+    std::string path = sdPath(pathIn);
+    std::string file = path.substr(path.find_last_of("/\\") + 1);
+    std::string name = file.substr(0, file.find('.'));
+    size_t lr = name.rfind("_libretro");
+    if (lr != std::string::npos) name = name.substr(0, lr);
+    g_coreNameStore = name.empty() ? "core" : name;
+    g_coreName = g_coreNameStore.c_str();
+#ifdef _WIN32
+    std::string dir = path.substr(0, path.find_last_of("/\\"));
+    std::replace(dir.begin(), dir.end(), '/', '\\');
+    SetDllDirectoryA(dir.c_str());  // for any DLLs the core needs next to it
+    std::string winp = path;
+    std::replace(winp.begin(), winp.end(), '/', '\\');
+    HMODULE h = LoadLibraryA(winp.c_str());
+    if (!h) {
+        err = "Couldn't open the emulator core " + file + " (error " + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    auto sym = [&](const char* n) { return (void*)GetProcAddress(h, n); };
+#else
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        const char* e = dlerror();
+        err = "Couldn't open the emulator core " + file + (e ? std::string(": ") + e : "");
+        return false;
+    }
+    auto sym = [&](const char* n) { return dlsym(h, n); };
+#endif
+    bool ok = true;
+#define LOAD(field, n)                                       \
+    *(void**)&CORE.field = sym(n);                           \
+    if (!CORE.field) { ok = false; err = std::string(n) + " is missing from " + file; }
+    LOAD(set_environment, "retro_set_environment");
+    LOAD(set_video_refresh, "retro_set_video_refresh");
+    LOAD(set_audio_sample, "retro_set_audio_sample");
+    LOAD(set_audio_sample_batch, "retro_set_audio_sample_batch");
+    LOAD(set_input_poll, "retro_set_input_poll");
+    LOAD(set_input_state, "retro_set_input_state");
+    LOAD(init, "retro_init");
+    LOAD(deinit, "retro_deinit");
+    LOAD(api_version, "retro_api_version");
+    LOAD(get_system_info, "retro_get_system_info");
+    LOAD(get_system_av_info, "retro_get_system_av_info");
+    LOAD(set_controller_port_device, "retro_set_controller_port_device");
+    LOAD(reset, "retro_reset");
+    LOAD(run, "retro_run");
+    LOAD(serialize_size, "retro_serialize_size");
+    LOAD(serialize, "retro_serialize");
+    LOAD(unserialize, "retro_unserialize");
+    LOAD(cheat_reset, "retro_cheat_reset");
+    LOAD(cheat_set, "retro_cheat_set");
+    LOAD(load_game, "retro_load_game");
+    LOAD(unload_game, "retro_unload_game");
+    LOAD(get_memory_data, "retro_get_memory_data");
+    LOAD(get_memory_size, "retro_get_memory_size");
+#undef LOAD
+    if (ok && CORE.api_version() != RETRO_API_VERSION) {
+        err = file + " is for a different libretro version";
+        ok = false;
+    }
+    return ok;
+}
+
+// --- controllers -----------------------------------------------------------------------------
+// Xbox-style pads by position: the bottom face button is the Switch's B, the right one its A, the
+// left one Y and the top one X, so games get the same buttons as on the Switch.
+static SDL_GameController* g_pads[4] = {};
+static bool g_quit = false;
+
+static void openPads() {
+    for (int i = 0; i < 4; i++)
+        if (g_pads[i] && !SDL_GameControllerGetAttached(g_pads[i])) {
+            SDL_GameControllerClose(g_pads[i]);
+            g_pads[i] = nullptr;
+        }
+    for (int j = 0; j < SDL_NumJoysticks(); j++) {
+        if (!SDL_IsGameController(j)) continue;
+        SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(j);
+        bool have = false;
+        for (int i = 0; i < 4; i++)
+            if (g_pads[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[i])) == id) have = true;
+        if (have) continue;
+        for (int i = 0; i < 4; i++)
+            if (!g_pads[i]) {
+                g_pads[i] = SDL_GameControllerOpen(j);
+                break;
+            }
+    }
+}
+
+bool appletMainLoop() {
+    static bool started = false;
+    if (!started) {
+        started = true;
+        SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+        openPads();
+    }
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_QUIT) g_quit = true;
+        else if (e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED) openPads();
+    }
+    return !g_quit;
+}
+
+void padInitializeIndex(PadState* p, int index) {
+    p->index = index == HidNpadIdType_Handheld ? 0 : std::clamp(index, 0, 3);
+}
+
+static int16_t axis(SDL_GameController* c, SDL_GameControllerAxis a) {
+    int v = SDL_GameControllerGetAxis(c, a);
+    return (int16_t)std::clamp(v, -0x7fff, 0x7fff);
+}
+
+void padUpdate(PadState* p) {
+    p->prev = p->cur;
+    uint64_t b = 0;
+    p->sticks[0] = p->sticks[1] = HidAnalogStickState{};
+    SDL_GameController* c = g_pads[p->index];
+    p->connected = c != nullptr || p->index == 0;  // player 1 always has the keyboard
+    if (c) {
+        static const struct { SDL_GameControllerButton sdl; uint64_t nx; } MAP[] = {
+            {SDL_CONTROLLER_BUTTON_A, HidNpadButton_B},          {SDL_CONTROLLER_BUTTON_B, HidNpadButton_A},
+            {SDL_CONTROLLER_BUTTON_X, HidNpadButton_Y},          {SDL_CONTROLLER_BUTTON_Y, HidNpadButton_X},
+            {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, HidNpadButton_L}, {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, HidNpadButton_R},
+            {SDL_CONTROLLER_BUTTON_START, HidNpadButton_Plus},   {SDL_CONTROLLER_BUTTON_BACK, HidNpadButton_Minus},
+            {SDL_CONTROLLER_BUTTON_LEFTSTICK, HidNpadButton_StickL}, {SDL_CONTROLLER_BUTTON_RIGHTSTICK, HidNpadButton_StickR},
+            {SDL_CONTROLLER_BUTTON_DPAD_UP, HidNpadButton_Up},   {SDL_CONTROLLER_BUTTON_DPAD_DOWN, HidNpadButton_Down},
+            {SDL_CONTROLLER_BUTTON_DPAD_LEFT, HidNpadButton_Left}, {SDL_CONTROLLER_BUTTON_DPAD_RIGHT, HidNpadButton_Right},
+        };
+        for (auto& m : MAP)
+            if (SDL_GameControllerGetButton(c, m.sdl)) b |= m.nx;
+        if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_GUIDE)) b |= HidNpadButton_Plus | HidNpadButton_Minus;
+        if (SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 0x4000) b |= HidNpadButton_ZL;
+        if (SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 0x4000) b |= HidNpadButton_ZR;
+        p->sticks[0] = {axis(c, SDL_CONTROLLER_AXIS_LEFTX), (int16_t)-axis(c, SDL_CONTROLLER_AXIS_LEFTY)};
+        p->sticks[1] = {axis(c, SDL_CONTROLLER_AXIS_RIGHTX), (int16_t)-axis(c, SDL_CONTROLLER_AXIS_RIGHTY)};
+    }
+    if (p->index == 0) {
+        // Keyboard: arrows, Z (bottom) X (right) A (left) S (top), Q W shoulders, 1 3 triggers,
+        // Enter Start, Right Shift Select, Esc the pause menu.
+        const Uint8* k = SDL_GetKeyboardState(nullptr);
+        static const struct { SDL_Scancode sc; uint64_t nx; } KEYS[] = {
+            {SDL_SCANCODE_UP, HidNpadButton_Up},     {SDL_SCANCODE_DOWN, HidNpadButton_Down},
+            {SDL_SCANCODE_LEFT, HidNpadButton_Left}, {SDL_SCANCODE_RIGHT, HidNpadButton_Right},
+            {SDL_SCANCODE_Z, HidNpadButton_B},       {SDL_SCANCODE_X, HidNpadButton_A},
+            {SDL_SCANCODE_A, HidNpadButton_Y},       {SDL_SCANCODE_S, HidNpadButton_X},
+            {SDL_SCANCODE_Q, HidNpadButton_L},       {SDL_SCANCODE_W, HidNpadButton_R},
+            {SDL_SCANCODE_1, HidNpadButton_ZL},      {SDL_SCANCODE_3, HidNpadButton_ZR},
+            {SDL_SCANCODE_RETURN, HidNpadButton_Plus}, {SDL_SCANCODE_RSHIFT, HidNpadButton_Minus},
+            {SDL_SCANCODE_ESCAPE, HidNpadButton_Plus | HidNpadButton_Minus},
+        };
+        for (auto& m : KEYS)
+            if (k[m.sc]) b |= m.nx;
+    }
+    // The left stick also counts as directions (menus use these).
+    const int t = 0x7fff / 2;
+    if (p->sticks[0].x < -t) b |= HidNpadButton_StickLLeft;
+    if (p->sticks[0].x > t) b |= HidNpadButton_StickLRight;
+    if (p->sticks[0].y > t) b |= HidNpadButton_StickLUp;
+    if (p->sticks[0].y < -t) b |= HidNpadButton_StickLDown;
+    p->cur = b;
+}

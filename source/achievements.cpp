@@ -1,9 +1,20 @@
 // SPDX-License-Identifier: MIT
 #include "achievements.h"
 
+#ifdef COMET_PC
+#include "pc/switch_pc.h"
+#else
 #include <switch.h>
+#define SD(p) (p)
+#endif
 #include <curl/curl.h>
 #include "libretro.h"
+#ifdef COMET_PC
+#include "pc/core_dl.h"
+#define COMET_PLATFORM "Windows"
+#else
+#define COMET_PLATFORM "Nintendo Switch"
+#endif
 #include "rc_client.h"
 #include "rc_libretro.h"
 
@@ -37,8 +48,8 @@ void push(const std::string& title, const std::string& detail, bool big = false)
     messages.push_back({title, detail, big});
 }
 
-const char* INI = "sdmc:/config/lumrift/retroachievements.ini";
-const char* CA = "sdmc:/config/lumrift/cacert.pem";
+#define INI SD("sdmc:/config/lumrift/retroachievements.ini")
+#define CA SD("sdmc:/config/lumrift/cacert.pem")
 
 std::string iniValue(const std::string& key) {
     FILE* f = fopen(INI, "r");
@@ -82,7 +93,7 @@ void serverCall(const rc_api_request_t* req, rc_client_server_callback_t done, v
     std::string type = req->content_type ? req->content_type : "application/x-www-form-urlencoded";
     char clause[128] = "";
     rc_client_get_user_agent_clause(c, clause, sizeof(clause));
-    std::string agent = std::string("LumriftComet/") + COMET_VERSION + " (Nintendo Switch; " + COMET_CORE + ") " + clause;
+    std::string agent = std::string("LumriftComet/") + COMET_VERSION + " (" COMET_PLATFORM "; " + COMET_CORE + ") " + clause;
     bool hasPost = req->post_data != nullptr;
     inFlight++;
     std::thread([=] {

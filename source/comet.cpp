@@ -1,4 +1,4 @@
-// Lumrift Comet: a small libretro player for Nintendo Switch homebrew.
+// Lumrift Comet: a small libretro player for Nintendo Switch homebrew and Windows.
 //
 // Each comet-<core>.nro is this player built together with one libretro core. Lumrift (or any
 // launcher) starts it with a game path; Comet runs the game with its own pause menu and, when
@@ -6,19 +6,29 @@
 //
 //   comet-<core>.nro "<game path>" [--return "<nro to load on quit>"]
 //
+// On a PC (COMET_PC) there's one comet.exe, and the core is a separate file it loads:
+//   comet.exe -L "<core>_libretro.dll" "<game path>"
+//
 // Copyright (C) 2026 Jayrillix and the Lumrift Comet contributors.
 // SPDX-License-Identifier: MIT
 
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
-#include <GLES2/gl2.h>
 #include <dirent.h>
+#ifdef COMET_PC
+#include "pc/switch_pc.h"
+#else
+#include <GLES2/gl2.h>
 #include <switch.h>
+#define SD(p) (p)
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -28,6 +38,9 @@
 
 #include "libretro.h"
 #include "achievements.h"
+#ifdef COMET_PC
+#include "pc/core_dl.h"
+#endif
 
 #ifndef COMET_CORE
 #define COMET_CORE "core"
@@ -38,7 +51,16 @@
 
 static const int W = 1280, H = 720;
 static const char* DEFAULT_RETURN = "sdmc:/switch/lumrift/lumrift.nro";
+#ifdef COMET_PC
+#define ROOT SD("sdmc:/config/lumrift-comet")  // in Lumrift's folder on the PC
+// Button names on a PC (Xbox-style pads; Esc on the keyboard).
+#define TXT_MENU_HINT "Press Start and Back together (or Esc) for the menu"
+#define TXT_REWIND "Rewind (LT) and fast-forward (RT)"
+#else
 static const char* ROOT = "sdmc:/config/lumrift-comet";
+#define TXT_MENU_HINT "Press + and \xe2\x88\x92 together for the menu"
+#define TXT_REWIND "Rewind (ZL) and fast-forward (ZR)"
+#endif
 
 // --- small helpers ---------------------------------------------------------------------------
 static void mkdirs(const std::string& dir) {
@@ -278,6 +300,11 @@ static retro_proc_address_t hwProc(const char* sym) { return (retro_proc_address
 static void coreContext() { if (HW.on && HW.coreCtx) SDL_GL_MakeCurrent(P.win, HW.coreCtx); }
 static void menuContext() { if (HW.on && HW.sdlCtx) SDL_GL_MakeCurrent(P.win, HW.sdlCtx); }
 
+#ifdef COMET_PC
+// PC: GPU cores aren't offered yet (SET_HW_RENDER says no), so these never run.
+static bool hwStart(std::string& err) { err = "This emulator needs GPU support, which Comet for PC doesn't have yet"; return false; }
+static void hwFrameDone(unsigned, unsigned) {}
+#else
 static bool hwStart(std::string& err) {
     HW.sdlCtx = SDL_GL_GetCurrentContext();
     const retro_hw_render_callback& cb = HW.cb;
@@ -360,6 +387,7 @@ static void hwFrameDone(unsigned w, unsigned h) {
     HW.frameH = h;
     HW.fresh = true;
 }
+#endif
 
 // With the menu's context current again: hand the frame to the texture that gets drawn.
 static void hwPresent() {
@@ -632,6 +660,9 @@ static bool envCb(unsigned cmd, void* data) {
             P.running = false;
             return true;
         case RETRO_ENVIRONMENT_SET_HW_RENDER: {
+#ifdef COMET_PC
+            return false;  // software-drawn cores only on PC for now
+#endif
             retro_hw_render_callback* cb = (retro_hw_render_callback*)data;
             if (cb->context_type != RETRO_HW_CONTEXT_OPENGL && cb->context_type != RETRO_HW_CONTEXT_OPENGL_CORE &&
                 cb->context_type != RETRO_HW_CONTEXT_OPENGLES2 && cb->context_type != RETRO_HW_CONTEXT_OPENGLES3 &&
@@ -879,12 +910,32 @@ static void drawToast() {
 enum MenuResult { MENU_RESUME, MENU_QUIT };
 
 static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
+#ifdef COMET_PC
+    SDL_Delay(8);  // menus redraw at about the screen's pace instead of as fast as the PC can
+#endif
     uint64_t held = 0, down = 0;
     for (int i = 0; i < 4; i++) {
         padUpdate(&P.pads[i]);
         held |= padGetButtons(&P.pads[i]);
         down |= padGetButtonsDown(&P.pads[i]);
     }
+#ifdef COMET_PC
+    // Menus on a PC: the bottom face button (Xbox A, keyboard Z or Enter) selects and the right
+    // one (Xbox B, keyboard X or Backspace) goes back, as Windows players expect.
+    auto swapAB = [](uint64_t v) {
+        uint64_t a = v & HidNpadButton_A, b = v & HidNpadButton_B;
+        return (v & ~(uint64_t)(HidNpadButton_A | HidNpadButton_B)) | (a ? HidNpadButton_B : 0) | (b ? HidNpadButton_A : 0);
+    };
+    held = swapAB(held);
+    down = swapAB(down);
+    static bool enterWas = false, backWas = false;
+    const Uint8* k = SDL_GetKeyboardState(nullptr);
+    bool enter = k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER], back = k[SDL_SCANCODE_BACKSPACE];
+    if (enter) { held = (held & ~(uint64_t)HidNpadButton_Plus) | HidNpadButton_A; if (!enterWas) down = (down & ~(uint64_t)HidNpadButton_Plus) | HidNpadButton_A; }
+    if (back) { held |= HidNpadButton_B; if (!backWas) down |= HidNpadButton_B; }
+    enterWas = enter;
+    backWas = back;
+#endif
     if (downOut) *downOut = down;
     return held;
 }
@@ -1106,7 +1157,7 @@ static MenuResult pauseMenu() {
         vals[M_CHEATS] = CHEATS.empty() ? "None" : on ? std::to_string(on) + " on" : std::to_string(CHEATS.size());
         vals[M_CONTROLS] = G.swapAB ? "A and B swapped" : "Default";
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
-        const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", "Rewind (ZL) and fast-forward (ZR)",
+        const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", TXT_REWIND,
                                        "Screen", "Size", "Cheats & GameShark", "Achievements", "Controls", "Reset game", "Quit to Lumrift"};
         for (int i = 0; i < M_COUNT; i++) {
             int y = py + 122 + i * rowH;
@@ -1142,12 +1193,52 @@ static void errorScreen(const std::string& msg) {
     }
 }
 
+#ifdef COMET_PC
+// --- frame pacing (PC) -----------------------------------------------------------------------
+// The Switch's screen is always 60 Hz, so vsync paces games there. PC screens run at 60, 75, 144
+// Hz and more: when the screen's rate matches the game's, vsync paces it; otherwise Comet times
+// each frame itself (vsync off), so games never run too fast or too slow.
+static bool g_pace = false;
+static double g_frameTime = 1.0 / 60;
+
+static void setupPacing() {
+    double fps = P.av.timing.fps > 1 ? P.av.timing.fps : 60;
+    g_frameTime = 1.0 / fps;
+    SDL_DisplayMode m{};
+    int idx = SDL_GetWindowDisplayIndex(P.win);
+    bool match = SDL_GetCurrentDisplayMode(idx < 0 ? 0 : idx, &m) == 0 && m.refresh_rate > 0 &&
+                 std::abs(m.refresh_rate - fps) < 1.5;
+    g_pace = !match;
+    SDL_RenderSetVSync(P.ren, g_pace ? 0 : 1);
+    logLine("game %.2f fps, screen %d Hz: %s", fps, m.refresh_rate, g_pace ? "timed by Comet" : "vsync");
+}
+
+static void paceFrame() {
+    if (!g_pace) return;
+    static Uint64 next = 0;
+    const Uint64 freq = SDL_GetPerformanceFrequency(), per = (Uint64)(freq * g_frameTime);
+    Uint64 now = SDL_GetPerformanceCounter();
+    if (!next || now > next + per * 4) next = now;  // first frame, or after a pause: start over
+    next += per;
+    while ((now = SDL_GetPerformanceCounter()) < next) {
+        double ms = (double)(next - now) * 1000.0 / freq;
+        if (ms > 2) SDL_Delay((Uint32)(ms - 1.5));
+    }
+}
+#endif
+
 // --- startup ---------------------------------------------------------------------------------
 // Lumrift's typeface (Space Grotesk, SIL Open Font License) when Lumrift is installed; otherwise
 // the Switch's own font.
 static bool openFonts() {
-    const char* reg = "sdmc:/config/lumrift/fonts/SpaceGrotesk-Regular.ttf";
-    const char* bold = "sdmc:/config/lumrift/fonts/SpaceGrotesk-Bold.ttf";
+    std::string regS = SD("sdmc:/config/lumrift/fonts/SpaceGrotesk-Regular.ttf");
+    std::string boldS = SD("sdmc:/config/lumrift/fonts/SpaceGrotesk-Bold.ttf");
+#ifdef COMET_PC
+    if (!exists(regS)) regS = "C:/Windows/Fonts/segoeui.ttf";  // without Lumrift's fonts: Windows' own
+    if (!exists(boldS)) boldS = "C:/Windows/Fonts/segoeuib.ttf";
+#endif
+    const char* reg = regS.c_str();
+    const char* bold = boldS.c_str();
     if (exists(reg)) P.font = TTF_OpenFont(reg, 30);
     if (exists(bold)) P.bigFont = TTF_OpenFont(bold, 42);
     else if (exists(reg) && (P.bigFont = TTF_OpenFont(reg, 42))) TTF_SetFontStyle(P.bigFont, TTF_STYLE_BOLD);
@@ -1195,12 +1286,18 @@ static std::string loadGame(const std::string& path) {
 }
 
 int main(int argc, char** argv) {
-    std::string game, ret = DEFAULT_RETURN;
+    std::string game, ret = DEFAULT_RETURN, corePath;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--return" && i + 1 < argc) ret = argv[++i];
+        else if ((a == "-L" || a == "--core") && i + 1 < argc) corePath = argv[++i];  // PC: the core file
         else if (game.empty()) game = a;
     }
+#ifdef COMET_PC
+    std::string coreErr;
+    bool coreOk = !corePath.empty() && coreLoad(corePath, coreErr);
+    if (corePath.empty()) coreErr = "No emulator core was given. Start games from Lumrift.";
+#endif
 
     plInitialize(PlServiceType_User);
     padConfigureInput(4, HidNpadStyleSet_NpadStandard);
@@ -1212,13 +1309,36 @@ int main(int argc, char** argv) {
 
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO);
     TTF_Init();
+#ifdef COMET_PC
+    // Full screen at the desktop's size; Comet still lays everything out at 1280x720.
+    SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+    P.win = SDL_CreateWindow("Lumrift Comet", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W, H,
+                             getenv("COMET_WINDOWED") ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+    P.ren = SDL_CreateRenderer(P.win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!P.ren) P.ren = SDL_CreateRenderer(P.win, -1, 0);
+    SDL_RenderSetLogicalSize(P.ren, W, H);
+    SDL_ShowCursor(SDL_DISABLE);
+#else
     P.win = SDL_CreateWindow("Lumrift Comet", 0, 0, W, H, SDL_WINDOW_FULLSCREEN);
     P.ren = SDL_CreateRenderer(P.win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+#endif
     openFonts();
 
-    P.systemDir = exists("sdmc:/config/lumrift-comet/system") ? "sdmc:/config/lumrift-comet/system" : "sdmc:/retroarch/system";
+    {
+        std::string own = SD("sdmc:/config/lumrift-comet/system");
+        P.systemDir = exists(own) ? own : SD("sdmc:/retroarch/system");
+#ifdef COMET_PC
+        if (!exists(own)) {  // on a PC: Comet's own BIOS folder, made on first run
+            mkdirs(own);
+            P.systemDir = own;
+        }
+#endif
+    }
     P.saveDir = std::string(ROOT) + "/saves/" + COMET_CORE;
-    mkdirs(P.saveDir);
+#ifdef COMET_PC
+    if (coreOk)
+#endif
+        mkdirs(P.saveDir);
     g_log = fopen((std::string(ROOT) + "/last-run.log").c_str(), "w");
     {
         u64 total = 0, used = 0;
@@ -1234,6 +1354,17 @@ int main(int argc, char** argv) {
     P.gameBase = baseName(game);
     logLine("BIOS folder: %s", P.systemDir.c_str());
     P.gamePath = game;
+#ifdef COMET_PC
+    if (!coreOk) {
+        logLine("core: %s", coreErr.c_str());
+        errorScreen(coreErr);
+        if (g_log) fclose(g_log);
+        TTF_Quit();
+        SDL_Quit();
+        return 1;
+    }
+    logLine("core file: %s", corePath.c_str());
+#endif
 
     loadOverrides();
     retro_set_environment(envCb);
@@ -1272,6 +1403,9 @@ int main(int argc, char** argv) {
                 P.running = false;
             }
         }
+#ifdef COMET_PC
+        setupPacing();
+#endif
         P.sampleRate = P.av.timing.sample_rate > 0 ? P.av.timing.sample_rate : 48000;
         SDL_AudioSpec want{}, have{};
         want.freq = (int)(P.sampleRate + 0.5);
@@ -1283,7 +1417,7 @@ int main(int argc, char** argv) {
         loadSram();
         loadGameSettings();
         loadCheats();
-        toast("Press + and \xe2\x88\x92 together for the menu");
+        toast(TXT_MENU_HINT);
         ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
 
         Uint32 lastSave = SDL_GetTicks();
@@ -1338,6 +1472,9 @@ int main(int argc, char** argv) {
             drawToast();
             drawBanner();
             SDL_RenderPresent(P.ren);
+#ifdef COMET_PC
+            paceFrame();
+#endif
             static int frames = 0;
             if (++frames == 1 || frames == 60 || frames == 600) logLine("frame %d shown (%dx%d)", frames, lastW, lastH);
             if (SDL_GetTicks() - lastSave > 10000) {  // keep in-game saves safe even if the Switch is turned off

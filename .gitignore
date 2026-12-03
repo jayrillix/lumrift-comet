@@ -10,3 +10,6 @@ lc/
 lc-src/
 lc-include/
 rc/
+obj-pc/
+/comet
+comet.exe

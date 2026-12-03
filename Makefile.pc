@@ -1,0 +1,44 @@
+# Lumrift Comet for PC: one comet.exe that loads any libretro core (<core>_libretro.dll) given
+# with -L. Windows (MSYS2 UCRT64) is what's released; Linux builds too, for testing.
+#   make -f Makefile.pc            (needs include/libretro.h and rcheevos in rc/, see build-pc.sh)
+# SPDX-License-Identifier: MIT
+VERSION ?= 0.2.0
+CXX ?= g++
+CC ?= gcc
+PKGS := sdl2 SDL2_ttf libcurl zlib
+UNAME := $(shell uname -s)
+ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
+  TARGET := comet.exe
+  PLATFORM_LIBS := -mwindows -static-libgcc -static-libstdc++ -lws2_32
+else
+  TARGET := comet
+  PLATFORM_LIBS := -ldl -lpthread
+endif
+
+FLAGS := -O2 -Wall -DCOMET_PC -DCOMET_VERSION=\"$(VERSION)\" -DRC_CLIENT_SUPPORTS_HASH -DRC_DISABLE_LUA \
+         -Iinclude -Isource -Irc/include -Irc/src $(shell pkg-config --cflags $(PKGS))
+CXXFLAGS := $(FLAGS) -std=gnu++17
+CFLAGS := $(FLAGS) -std=gnu11 -Wno-unused-function
+
+RC_SRC := $(wildcard rc/src/*.c rc/src/rcheevos/*.c rc/src/rhash/*.c rc/src/rapi/*.c)
+OBJ := obj-pc/comet.o obj-pc/achievements.o obj-pc/pc.o $(patsubst rc/src/%.c,obj-pc/rc/%.o,$(RC_SRC))
+
+$(TARGET): $(OBJ)
+	$(CXX) $(OBJ) -o $@ $(shell pkg-config --libs $(PKGS)) $(PLATFORM_LIBS)
+
+obj-pc/%.o: source/%.cpp source/pc/switch_pc.h source/pc/core_dl.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+obj-pc/pc.o: source/pc/pc.cpp source/pc/switch_pc.h source/pc/core_dl.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isource/pc -c $< -o $@
+
+obj-pc/rc/%.o: rc/src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -rf obj-pc comet comet.exe
+
+.PHONY: clean
