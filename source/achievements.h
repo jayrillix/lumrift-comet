@@ -18,7 +18,8 @@ void idle();       // while paused
 void reset();      // after a reset or a loaded state
 void shutdown();   // before quitting: lets unlocks that are still being sent finish
 
-bool active();     // signed in and the game has achievements
+bool active();
+bool signedIn();  // a RetroAchievements account is set up (achievements start for this game)     // signed in and the game has achievements
 std::string summary();  // "12 of 40 unlocked"
 
 // Pop-ups for the player, oldest first. big = an unlock.

@@ -32,6 +32,7 @@ namespace {
 rc_client_t* client = nullptr;
 rc_libretro_memory_regions_t memory{};
 std::atomic<bool> memoryReady{false}, gameLoaded{false};
+std::atomic<bool> memoryWanted{false};  // the game's achievements loaded: map its memory on the game's own thread
 std::atomic<int> inFlight{0};
 uint32_t consoleId = 0;
 
@@ -156,8 +157,9 @@ void onGameLoaded(int result, const char* error, rc_client_t* c, void*) {
     }
     const rc_client_game_t* g = rc_client_get_game_info(c);
     if (g) consoleId = g->console_id;
-    rc_libretro_memory_init(&memory, haveMap ? &mapCopy : nullptr, coreMemoryInfo, consoleId);
-    memoryReady = true;
+    // This runs on a network thread: asking the emulator for its memory from here can catch it
+    // mid-frame (N64 crashed), so frame() does it on the game's thread.
+    memoryWanted = true;
     gameLoaded = true;
     rc_client_user_game_summary_t s{};
     rc_client_get_user_game_summary(c, &s);
@@ -226,7 +228,12 @@ void start(const std::string& path, const std::string& ext, const uint8_t* data,
 }
 
 void frame() {
-    if (client) rc_client_do_frame(client);
+    if (!client) return;
+    if (memoryWanted.exchange(false)) {
+        rc_libretro_memory_init(&memory, haveMap ? &mapCopy : nullptr, coreMemoryInfo, consoleId);
+        memoryReady = true;
+    }
+    rc_client_do_frame(client);
 }
 
 void idle() {
@@ -254,6 +261,7 @@ void shutdown() {
 }
 
 bool active() { return client && gameLoaded; }
+bool signedIn() { return client != nullptr; }
 
 std::string summary() {
     if (!active()) return "";

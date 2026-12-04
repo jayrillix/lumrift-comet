@@ -412,10 +412,13 @@ static void hwPresent() {
 
 // One emulated frame, whichever way the core draws.
 static void runCore() {
+    static int runs = 0;
+    if (runs < 2) logLine(runs == 0 ? "running the first frame" : "second frame");  // traces a crash at the start
     coreContext();
     retro_run();
     menuContext();
     hwPresent();
+    if (runs < 2 && ++runs == 1) logLine("first frame done");
 }
 
 static void videoCb(const void* data, unsigned w, unsigned h, size_t pitch) {
@@ -1462,6 +1465,7 @@ int main(int argc, char** argv) {
         loadCheats();
         toast(TXT_MENU_HINT);
         ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
+        logLine("achievements: %s", ra::signedIn() ? "signing in" : "off (not signed in)");
 
         Uint32 lastSave = SDL_GetTicks();
         while (P.running && appletMainLoop()) {
