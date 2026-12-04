@@ -677,10 +677,12 @@ static bool envCb(unsigned cmd, void* data) {
         case RETRO_ENVIRONMENT_SHUTDOWN:
             P.running = false;
             return true;
+#ifdef COMET_PC
         case 0x800003: {  // RetroArch's GET_CLEAR_ALL_THREAD_WAITS_CB: N64 (mupen64plus) calls it unchecked
             *(retro_environment_t*)data = [](unsigned, void*) -> bool { return true; };
             return true;
         }
+#endif
 #ifdef COMET_PC
         case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK: {  // typed keys for computer systems
             static retro_keyboard_event_t kb = nullptr;
