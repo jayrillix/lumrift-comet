@@ -16,6 +16,30 @@
 #endif
 
 CoreFns CORE{};
+void (*g_pcLog)(const char*) = nullptr;
+
+#ifdef _WIN32
+// A crash on Windows: write where it happened (which program or core, and where in it) to the
+// log before Windows closes Comet, so it can be traced.
+static LONG WINAPI onCrash(EXCEPTION_POINTERS* ep) {
+    if (g_pcLog && ep && ep->ExceptionRecord) {
+        void* addr = ep->ExceptionRecord->ExceptionAddress;
+        HMODULE mod = nullptr;
+        char name[MAX_PATH] = "?";
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)addr, &mod);
+        if (mod) GetModuleFileNameA(mod, name, sizeof name);
+        const char* file = strrchr(name, '\\');
+        char line[512];
+        snprintf(line, sizeof line, "CRASH: exception 0x%08lx in %s at +0x%llx%s", (unsigned long)ep->ExceptionRecord->ExceptionCode,
+                 file ? file + 1 : name, (unsigned long long)((char*)addr - (char*)mod),
+                 ep->ExceptionRecord->ExceptionCode == 0xC00000FD ? " (ran out of stack)" : "");
+        g_pcLog(line);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static const bool g_crashHandler = (SetUnhandledExceptionFilter(onCrash), true);
+#endif
 const char* g_coreName = "core";
 static std::string g_coreNameStore;
 

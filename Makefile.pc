@@ -9,7 +9,8 @@ PKGS := sdl2 SDL2_ttf libcurl zlib
 UNAME := $(shell uname -s)
 ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
   TARGET := comet.exe
-  PLATFORM_LIBS := -mwindows -static-libgcc -static-libstdc++ -lws2_32
+  # 16 MB of stack, like other platforms give: some cores (N64...) need more than Windows' 1 MB.
+  PLATFORM_LIBS := -mwindows -static-libgcc -static-libstdc++ -lws2_32 -Wl,--stack,16777216
 else
   TARGET := comet
   PLATFORM_LIBS := -ldl -lpthread

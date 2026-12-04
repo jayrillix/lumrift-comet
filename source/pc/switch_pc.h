@@ -78,6 +78,9 @@ bool pcKeyHeld(unsigned retroKey);
 // Called for every key press and release (cores that take typed keys through a callback).
 extern void (*g_pcKeyEvent)(bool down, unsigned retroKey, uint32_t character, uint16_t mods);
 
+// Where Comet's log lines go (set by Comet), for the crash handler.
+extern void (*g_pcLog)(const char*);
+
 // Lumrift's folder (Documents\Lumrift, or wherever Lumrift is portable): "sdmc:/" paths point here.
 std::string pcBase();
 std::string sdPath(const std::string& p);

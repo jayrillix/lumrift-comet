@@ -696,6 +696,16 @@ static bool envCb(unsigned cmd, void* data) {
             return true;
         }
         default:
+#ifdef COMET_PC
+            {  // note each request Comet doesn't handle, once (helps trace a core that misbehaves)
+                static std::vector<unsigned> seen;
+                unsigned c = cmd & ~RETRO_ENVIRONMENT_EXPERIMENTAL;
+                if (std::find(seen.begin(), seen.end(), c) == seen.end() && seen.size() < 64) {
+                    seen.push_back(c);
+                    logLine("core asked for %u (not supported)", c);
+                }
+            }
+#endif
             return false;
     }
 }
@@ -1390,12 +1400,17 @@ int main(int argc, char** argv) {
 #endif
 
     loadOverrides();
+#ifdef COMET_PC
+    g_pcLog = [](const char* l) { logLine("%s", l); };
+    logLine("setting up the core");
+#endif
     retro_set_environment(envCb);
     retro_set_video_refresh(videoCb);
     retro_set_audio_sample(audioSampleCb);
     retro_set_audio_sample_batch(audioBatchCb);
     retro_set_input_poll(inputPollCb);
     retro_set_input_state(inputStateCb);
+    logLine("core set up");
     retro_get_system_info(&P.sys);
     logLine("calling retro_init");
     retro_init();
