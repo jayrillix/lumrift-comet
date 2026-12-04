@@ -380,7 +380,26 @@ static bool hwStart(std::string& err) {
     logLine("hardware rendering: context type %d v%u.%u, framebuffer %dx%d status 0x%x, GL %s", (int)cb.context_type,
             cb.version_major, cb.version_minor, HW.w, HW.h, (unsigned)status, (const char*)glGetString(GL_VERSION));
     HW.px.resize((size_t)HW.w * HW.h * 4);
+    // GPU cores keep a cache of compiled shaders (N64's GLideN64: <BIOS folder>/Mupen64plus/*.shaders).
+    // A damaged one crashes the core while it sets up its graphics, for every game. A marker file
+    // shows when the last start died right there: then the cache is cleared and rebuilt.
+    std::string marker = P.saveDir + "/.graphics-starting";
+    if (exists(marker)) {
+        int cleared = 0;
+        for (const std::string& dir : {P.systemDir + "/Mupen64plus", P.systemDir}) {
+            if (DIR* d = opendir(dir.c_str())) {
+                while (dirent* e = readdir(d)) {
+                    std::string n = e->d_name;
+                    if (n.find(".shaders") != std::string::npos && remove((dir + "/" + n).c_str()) == 0) cleared++;
+                }
+                closedir(d);
+            }
+        }
+        logLine("the last start crashed while setting up the graphics: cleared %d shader cache file(s)", cleared);
+    }
+    writeFile(marker, "", 0);
     if (cb.context_reset) cb.context_reset();
+    remove(marker.c_str());
     logLine("core graphics context ready");
     SDL_GL_MakeCurrent(P.win, HW.sdlCtx);
     HW.out = SDL_CreateTexture(P.ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, HW.w, HW.h);
