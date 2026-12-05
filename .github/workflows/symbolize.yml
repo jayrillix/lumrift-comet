@@ -10,6 +10,12 @@ on:
       offsets:
         description: Offsets from the crash line, separated by spaces (+0x1234 or 0x1234)
         required: true
+      disasm:
+        description: Optional. Disassemble around these offsets too (yes/no)
+        default: "no"
+      symbols:
+        description: Optional. List symbols whose names match this pattern (grep -E)
+        default: ""
 jobs:
   lookup:
     runs-on: ubuntu-latest
@@ -20,6 +26,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CORE: ${{ inputs.core }}
           OFFSETS: ${{ inputs.offsets }}
+          DISASM: ${{ inputs.disasm }}
+          SYMBOLS: ${{ inputs.symbols }}
         run: |
           url="https://github.com/${{ github.repository }}/releases/download/latest/comet-$CORE.elf.gz"
           curl -fsSL -o sym.elf.gz "$url"
@@ -30,3 +38,15 @@ jobs:
             echo "== $a"
             $DEVKITPRO/devkitA64/bin/aarch64-none-elf-addr2line -f -C -i -e sym.elf "$a"
           done
+          bin=$DEVKITPRO/devkitA64/bin/aarch64-none-elf
+          if [ "$DISASM" = yes ]; then
+            for a in $addrs; do
+              start=$(printf '0x%x' $((a - 0x60))); stop=$(printf '0x%x' $((a + 0x20)))
+              echo "== disassembly around $a"
+              $bin-objdump -d --no-show-raw-insn --start-address=$start --stop-address=$stop sym.elf | tail -n +7
+            done
+          fi
+          if [ -n "$SYMBOLS" ]; then
+            echo "== symbols matching $SYMBOLS"
+            $bin-nm -n -S sym.elf | grep -E "$SYMBOLS" | head -n 200
+          fi
