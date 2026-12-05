@@ -1561,10 +1561,13 @@ int main(int argc, char** argv) {
         }
         logLine("quitting");
         saveSram();
+        logLine("saving the resume state");
         saveState(-1);  // so a launcher can offer "continue where you left off"
         ra::shutdown();
         coreContext();
+        logLine("closing the game's graphics");
         if (HW.on && HW.cb.context_destroy) HW.cb.context_destroy();
+        logLine("unloading the game");
         retro_unload_game();
         retro_deinit();
         menuContext();
@@ -1578,6 +1581,7 @@ int main(int argc, char** argv) {
     SDL_DestroyRenderer(P.ren);
     SDL_DestroyWindow(P.win);
     SDL_Quit();
+    logLine("closed");  // Lumrift treats a log that got this far as a clean run
     plExit();
 
     // Go back to whatever launched us (Lumrift by default).
