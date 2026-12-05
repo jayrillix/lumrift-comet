@@ -1348,39 +1348,6 @@ static std::string loadGame(const std::string& path) {
     return "";
 }
 
-#ifndef COMET_PC
-// A crash on the Switch: write where it happened to last-run.log (Lumrift sends it with the crash
-// report), then let the system close Comet as usual. Offsets are from the start of the .nro, so
-// they can be looked up in the build's .elf (the "symbolize" workflow does that).
-extern "C" {
-extern char __start__[];
-alignas(16) u8 __nx_exception_stack[0x10000];
-u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
-u32 __nx_exception_ignoredebug = 1;
-void __libnx_exception_handler(ThreadExceptionDump* ctx) {
-    const u64 base = (u64)__start__;
-    if (g_log) {
-        fprintf(g_log, "CRASH: error %u, pc +0x%llx, lr +0x%llx, address 0x%llx, sp 0x%llx\n", ctx->error_desc,
-                (unsigned long long)(ctx->pc.x - base), (unsigned long long)(ctx->lr.x - base),
-                (unsigned long long)ctx->far.x, (unsigned long long)ctx->sp.x);
-        // the chain of callers (frame pointers), as far as it looks sane
-        u64 fp = ctx->fp.x, sp = ctx->sp.x;
-        fprintf(g_log, "CRASH stack:");
-        for (int i = 0; i < 32 && fp >= sp && fp < sp + 0x800000 && !(fp & 7); i++) {
-            u64 next = ((u64*)fp)[0], ret = ((u64*)fp)[1];
-            if (ret > base) fprintf(g_log, " +0x%llx", (unsigned long long)(ret - base));
-            if (next <= fp) break;
-            fp = next;
-        }
-        fprintf(g_log, "\n");
-        fflush(g_log);
-        fsync(fileno(g_log));
-    }
-    svcReturnFromException(KERNELRESULT(UnhandledUserInterrupt));
-}
-}
-#endif
-
 int main(int argc, char** argv) {
     std::string game, ret = DEFAULT_RETURN, corePath;
     for (int i = 1; i < argc; i++) {
