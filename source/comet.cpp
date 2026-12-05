@@ -1570,13 +1570,14 @@ int main(int argc, char** argv) {
             P.audio = 0;
         }
         coreContext();
-        // RetroArch's order: unload the game while its graphics still exist, then take them down
-        // (N64's GLideN64 crashed when its graphics went first).
+        // RetroArch's order: unload the game and close the core while its graphics still exist,
+        // then take them down (N64's GLideN64 crashed when its graphics went first).
         logLine("unloading the game");
         retro_unload_game();
+        logLine("closing the core");
+        retro_deinit();  // N64 closes the ROM here, which still uses its graphics
         logLine("closing the game's graphics");
         if (HW.on && HW.cb.context_destroy) HW.cb.context_destroy();
-        retro_deinit();
         menuContext();
     }
 
