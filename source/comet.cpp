@@ -1564,11 +1564,18 @@ int main(int argc, char** argv) {
         logLine("saving the resume state");
         saveState(-1);  // so a launcher can offer "continue where you left off"
         ra::shutdown();
+        // Sound off first: if a core fails while closing, SDL's sound thread isn't left running.
+        if (P.audio) {
+            SDL_CloseAudioDevice(P.audio);
+            P.audio = 0;
+        }
         coreContext();
-        logLine("closing the game's graphics");
-        if (HW.on && HW.cb.context_destroy) HW.cb.context_destroy();
+        // RetroArch's order: unload the game while its graphics still exist, then take them down
+        // (N64's GLideN64 crashed when its graphics went first).
         logLine("unloading the game");
         retro_unload_game();
+        logLine("closing the game's graphics");
+        if (HW.on && HW.cb.context_destroy) HW.cb.context_destroy();
         retro_deinit();
         menuContext();
     }
