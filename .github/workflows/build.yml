@@ -51,6 +51,14 @@ jobs:
         env:
           CORE_CMAKE: ${{ matrix.cmake }}
         run: bash build-core.sh "${{ matrix.name }}" "${{ matrix.repo }}" "${{ matrix.dir }}" "${{ matrix.make }}"
+      - name: Symbols (GPU cores)
+        # comet-<core>.elf.gz: the build with its symbols, so a Switch crash's offsets can be
+        # looked up (the "symbolize" workflow). GPU cores only, where the crashes have been.
+        if: success() && (matrix.name == 'mupen64plus_next' || matrix.name == 'ppsspp' || matrix.name == 'flycast')
+        run: |
+          ${DEVKITPRO}/devkitA64/bin/aarch64-none-elf-strip --only-keep-debug -o comet-${{ matrix.name }}.dbg comet-${{ matrix.name }}.elf || cp comet-${{ matrix.name }}.elf comet-${{ matrix.name }}.dbg
+          gzip -9 -c comet-${{ matrix.name }}.dbg > comet-${{ matrix.name }}.elf.gz
+          ls -la comet-${{ matrix.name }}.elf comet-${{ matrix.name }}.elf.gz
       - name: Core source (GPL)
         if: success()
         run: |
@@ -61,6 +69,7 @@ jobs:
           name: comet-${{ matrix.name }}
           path: |
             comet-${{ matrix.name }}.nro
+            comet-${{ matrix.name }}.elf.gz
             comet-${{ matrix.name }}.source.txt
             comet-${{ matrix.name }}-core-source.tar.gz
           retention-days: 14

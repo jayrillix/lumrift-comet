@@ -63,6 +63,8 @@ static const char* ROOT = "sdmc:/config/lumrift-comet";
 #define TXT_REWIND "Rewind (ZL) and fast-forward (ZR)"
 #endif
 
+static bool g_traceEnv = false;  // while the core sets up its graphics: log every request it makes
+
 // --- small helpers ---------------------------------------------------------------------------
 static void mkdirs(const std::string& dir) {
     for (size_t i = dir.find('/', 6); ; i = dir.find('/', i + 1)) {
@@ -398,7 +400,9 @@ static bool hwStart(std::string& err) {
         logLine("the last start crashed while setting up the graphics: cleared %d shader cache file(s)", cleared);
     }
     writeFile(marker, "", 0);
+    g_traceEnv = true;
     if (cb.context_reset) cb.context_reset();
+    g_traceEnv = false;
     remove(marker.c_str());
     logLine("core graphics context ready");
     SDL_GL_MakeCurrent(P.win, HW.sdlCtx);
@@ -581,6 +585,7 @@ static void loadOverrides() {
 }
 
 static bool envCb(unsigned cmd, void* data) {
+    if (g_traceEnv) logLine("  core request %u", cmd & ~RETRO_ENVIRONMENT_EXPERIMENTAL);
     switch (cmd & ~RETRO_ENVIRONMENT_EXPERIMENTAL) {
         case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
             ((retro_log_callback*)data)->log = logCb;
@@ -725,7 +730,6 @@ static bool envCb(unsigned cmd, void* data) {
             return true;
         }
         default:
-#ifdef COMET_PC
             {  // note each request Comet doesn't handle, once (helps trace a core that misbehaves)
                 static std::vector<unsigned> seen;
                 unsigned c = cmd & ~RETRO_ENVIRONMENT_EXPERIMENTAL;
@@ -734,7 +738,6 @@ static bool envCb(unsigned cmd, void* data) {
                     logLine("core asked for %u (not supported)", c);
                 }
             }
-#endif
             return false;
     }
 }
@@ -1344,6 +1347,39 @@ static std::string loadGame(const std::string& path) {
     if (!retro_load_game(&gi)) return "The emulator couldn't load this game";
     return "";
 }
+
+#ifndef COMET_PC
+// A crash on the Switch: write where it happened to last-run.log (Lumrift sends it with the crash
+// report), then let the system close Comet as usual. Offsets are from the start of the .nro, so
+// they can be looked up in the build's .elf (the "symbolize" workflow does that).
+extern "C" {
+extern char __start__[];
+alignas(16) u8 __nx_exception_stack[0x10000];
+u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
+u32 __nx_exception_ignoredebug = 1;
+void __libnx_exception_handler(ThreadExceptionDump* ctx) {
+    const u64 base = (u64)__start__;
+    if (g_log) {
+        fprintf(g_log, "CRASH: error %u, pc +0x%llx, lr +0x%llx, address 0x%llx, sp 0x%llx\n", ctx->error_desc,
+                (unsigned long long)(ctx->pc.x - base), (unsigned long long)(ctx->lr.x - base),
+                (unsigned long long)ctx->far.x, (unsigned long long)ctx->sp.x);
+        // the chain of callers (frame pointers), as far as it looks sane
+        u64 fp = ctx->fp.x, sp = ctx->sp.x;
+        fprintf(g_log, "CRASH stack:");
+        for (int i = 0; i < 32 && fp >= sp && fp < sp + 0x800000 && !(fp & 7); i++) {
+            u64 next = ((u64*)fp)[0], ret = ((u64*)fp)[1];
+            if (ret > base) fprintf(g_log, " +0x%llx", (unsigned long long)(ret - base));
+            if (next <= fp) break;
+            fp = next;
+        }
+        fprintf(g_log, "\n");
+        fflush(g_log);
+        fsync(fileno(g_log));
+    }
+    svcReturnFromException(KERNELRESULT(UnhandledUserInterrupt));
+}
+}
+#endif
 
 int main(int argc, char** argv) {
     std::string game, ret = DEFAULT_RETURN, corePath;

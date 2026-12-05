@@ -1,0 +1,32 @@
+# Looks up a Switch crash: the offsets from a "CRASH:" line in Comet's log, in the latest build's
+# symbols (comet-<core>.elf.gz in the "latest" release). Run it from the Actions tab.
+name: symbolize
+on:
+  workflow_dispatch:
+    inputs:
+      core:
+        description: The core (mupen64plus_next, ppsspp, flycast)
+        default: mupen64plus_next
+      offsets:
+        description: Offsets from the crash line, separated by spaces (+0x1234 or 0x1234)
+        required: true
+jobs:
+  lookup:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - name: Look up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE: ${{ inputs.core }}
+          OFFSETS: ${{ inputs.offsets }}
+        run: |
+          url="https://github.com/${{ github.repository }}/releases/download/latest/comet-$CORE.elf.gz"
+          curl -fsSL -o sym.elf.gz "$url"
+          gunzip sym.elf.gz
+          addrs=$(echo "$OFFSETS" | tr ' ,' '\n\n' | sed 's/^+//' | grep -E '^0x[0-9a-fA-F]+$' || true)
+          [ -n "$addrs" ] || { echo "no offsets given"; exit 1; }
+          for a in $addrs; do
+            echo "== $a"
+            $DEVKITPRO/devkitA64/bin/aarch64-none-elf-addr2line -f -C -i -e sym.elf "$a"
+          done
