@@ -40,6 +40,8 @@
 
 #include "libretro.h"
 #include "achievements.h"
+#include "phonepad.h"
+#include "qr.h"
 #ifdef COMET_PC
 #include "pc/core_dl.h"
 #endif
@@ -1407,9 +1409,48 @@ static void playerOrderMenu() {
 }
 #endif
 
+// Phone as a controller: a QR code to scan with a phone on the same Wi-Fi.
+static void phoneMenu() {
+    std::string url, err;
+    bool ok = phonepad::start(url, err);
+    QrCode qr;
+    if (ok) qrEncode(url, qr);
+    while (appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        if (down & (HidNpadButton_B | HidNpadButton_A)) break;
+        drawGame();
+        fill(0, 0, W, H, {8, 4, 20, 110});
+        const int px = 150, pw = 980, ph = 520, py = (H - ph) / 2 - 20;
+        drawPanel(px, py, pw, ph);
+        text(P.bigFont, "Phone as a controller", px + 44, py + 28, C_TEXT);
+        if (!ok) {
+            text(P.font, err, px + 46, py + 100, C_DIM);
+        } else {
+            const int cell = std::max(4, 340 / std::max(1, qr.size + 8)), qs = (qr.size + 8) * cell, qx = px + pw - qs - 50, qy = py + 110;
+            fill(qx, qy, qs, qs, {255, 255, 255, 255});
+            for (int y = 0; y < qr.size; y++)
+                for (int x = 0; x < qr.size; x++)
+                    if (qr.at(x, y)) fill(qx + (x + 4) * cell, qy + (y + 4) * cell, cell, cell, {0, 0, 0, 255});
+            const int tw = pw - qs - 140;
+            text(P.font, "1. Put your phone on the same Wi-Fi.", px + 46, py + 110, C_TEXT);
+            text(P.font, "2. Scan the code with its camera.", px + 46, py + 160, C_TEXT);
+            text(P.font, "3. Turn it sideways: it's the next player.", px + 46, py + 210, C_TEXT);
+            textClipped(P.font, url, px + 46, py + 290, tw, C_DIM);
+            int n = phonepad::phones();
+            text(P.font, n ? std::to_string(n) + (n == 1 ? " phone connected" : " phones connected") : "Waiting for a phone...",
+                 px + 46, py + 340, n ? C_ACCENT : C_DIM);
+            text(P.font, "Up to three phones: players 2, 3 and 4.", px + 46, py + 390, C_DIM);
+        }
+        text(P.font, "B  Back", W / 2, py + ph + 18, C_TEXT, true);
+        SDL_RenderPresent(P.ren);
+    }
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
+}
+
 // Controls: swap A/B, the button layout (for this system or this game), turbo, player order.
 static void controlsMenu() {
-    enum { C_SWAP, C_SCOPE, C_PLAYERS, C_RESET, C_FIRST };
+    enum { C_SWAP, C_SCOPE, C_PLAYERS, C_PHONE, C_RESET, C_FIRST };
     int sel = 0, scroll = 0;
     const int rows = 9, rowH = 50;
     bool dirty = false;
@@ -1445,6 +1486,7 @@ static void controlsMenu() {
         }
 #endif
         if (sel == C_RESET && a) { remapDefault(); dirty = true; toast("Default buttons"); }
+        if (sel == C_PHONE && a) phoneMenu();
         if (sel >= C_FIRST) {
             int r = sel - C_FIRST;
             std::string name = g_buttonNames[r].empty() ? RETRO_NAMES[r] : g_buttonNames[r];
@@ -1469,6 +1511,11 @@ static void controlsMenu() {
             if (i == C_SWAP) { label = "Swap A and B"; val = G.swapAB ? "On" : "Off"; }
             else if (i == C_SCOPE) { label = "Layout is for"; val = RM.game ? "This game only" : "All games of this system"; }
             else if (i == C_PLAYERS) { label = "Player order"; val = "Choose"; }
+            else if (i == C_PHONE) {
+                label = "Phone as a controller";
+                int ph = phonepad::phones();
+                val = ph ? std::to_string(ph) + " connected" : "Show the code";
+            }
             else if (i == C_RESET) { label = "Default buttons"; val = ""; }
             else {
                 int r = i - C_FIRST;
@@ -1870,6 +1917,8 @@ int main(int argc, char** argv) {
                         break;
                     }
             }
+            if (phonepad::running())
+                for (int i = 1; i < 4; i++) P.held[i] |= phonepad::held(i);  // phones are players 2-4
             uint64_t combo = HidNpadButton_Plus | HidNpadButton_Minus;
             if ((P.held[0] & combo) == combo) {
                 rumbleApply(true);
@@ -1922,6 +1971,7 @@ int main(int argc, char** argv) {
         }
         logLine("quitting");
         rumbleApply(true);
+        phonepad::stop();
         saveSram();
         logLine("saving the resume state");
         if (saveState(-1)) writeResumeInfo();  // so Lumrift can offer "continue where you left off", on any device
