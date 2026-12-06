@@ -327,8 +327,12 @@ void padUpdate(PadState* p) {
         };
         for (auto& m : MAP)
             if (SDL_GameControllerGetButton(c, m.sdl)) b |= m.nx;
-        // The Xbox button isn't used: Windows keeps it for its own Game Bar and task switcher, which
-        // popped up over Comet when it opened the menu. View + Menu opens Comet's menu.
+        // Comet's menu: press both sticks in (L3 + R3). Windows 11 keeps the Xbox button for its Game
+        // Bar and task switcher, and by default treats View + Menu as the Xbox button too ("Use View +
+        // Menu as Guide button in apps"), so those brought Windows' overlay up over the menu.
+        // View + Menu still works for anyone who turns that Windows setting off.
+        const uint64_t sticks = HidNpadButton_StickL | HidNpadButton_StickR;
+        if ((b & sticks) == sticks) b = (b & ~sticks) | HidNpadButton_Plus | HidNpadButton_Minus;
         if (SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 0x4000) b |= HidNpadButton_ZL;
         if (SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 0x4000) b |= HidNpadButton_ZR;
         p->sticks[0] = {axis(c, SDL_CONTROLLER_AXIS_LEFTX), (int16_t)-axis(c, SDL_CONTROLLER_AXIS_LEFTY)};

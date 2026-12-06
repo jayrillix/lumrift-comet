@@ -60,7 +60,7 @@ static const char* DEFAULT_RETURN = "sdmc:/switch/lumrift/lumrift.nro";
 #ifdef COMET_PC
 #define ROOT SD("sdmc:/config/lumrift-comet")  // in Lumrift's folder on the PC
 // Button names on a PC (Xbox-style pads; Esc on the keyboard).
-#define TXT_MENU_HINT "Press Start and Back together (or Esc) for the menu"
+#define TXT_MENU_HINT "Press both sticks in (or Esc) for the menu"
 #define TXT_REWIND "Rewind (LT) and fast-forward (RT)"
 #else
 static const char* ROOT = "sdmc:/config/lumrift-comet";
