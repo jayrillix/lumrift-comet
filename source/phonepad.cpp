@@ -47,6 +47,9 @@ std::mutex g_mu;
 uint64_t g_held[4];
 std::atomic<int> g_phones{0};
 bool g_taken[4];
+struct Pic { std::string png, name; };
+std::vector<Pic> g_pics;  // newest last, guarded by g_mu
+int g_picBase = 0;         // number of the oldest kept picture
 
 // --- SHA-1 and base64, for the WebSocket handshake ---------------------------------------------
 std::string sha1(const std::string& msg) {
@@ -242,6 +245,33 @@ void handle(int fd) {
         std::thread(websocket, fd).detach();
         return;
     }
+    if (path == base + "/pics" || path.rfind(base + "/pic/", 0) == 0) {
+        std::lock_guard<std::mutex> l(g_mu);
+        if (path == base + "/pics") {
+            std::string body = "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>Lumrift pictures</title><style>body{margin:0;background:#0f0a1f;color:#f4eeff;font:16px system-ui,sans-serif;padding:16px}"
+                "h1{font-size:20px;margin:4px 0 4px}p{color:#a99cc4;margin:0 0 16px}img{width:100%;border-radius:10px;display:block}"
+                "a{color:#cc77ff}figure{margin:0 0 18px}figcaption{color:#a99cc4;font-size:14px;margin-top:6px}</style></head><body>"
+                "<h1>Pictures from Lumrift</h1><p>Tap and hold a picture to save or share it.</p>";
+            if (g_pics.empty()) body += "<p>No pictures yet.</p>";
+            for (int i = (int)g_pics.size() - 1; i >= 0; i--) {
+                std::string u = base + "/pic/" + std::to_string(g_picBase + i) + ".png";
+                body += "<figure><a href=\"" + u + "\" download=\"" + g_pics[i].name + "\"><img src=\"" + u + "\" alt=\"\"></a><figcaption>" +
+                        g_pics[i].name + "</figcaption></figure>";
+            }
+            body += "</body></html>";
+            sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " +
+                            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+        } else {
+            int n = atoi(path.c_str() + base.size() + 5) - g_picBase;
+            if (n >= 0 && n < (int)g_pics.size())
+                sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: " + std::to_string(g_pics[n].png.size()) +
+                                "\r\nConnection: close\r\n\r\n" + g_pics[n].png);
+            else sendAll(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        CLOSESOCK(fd);
+        return;
+    }
     if (path == base || path == base + "/") {
         std::string body = PAGE;
         sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " +
@@ -342,6 +372,12 @@ void stop() {
 
 bool running() { return g_run; }
 int phones() { return g_phones; }
+
+void addPicture(const std::string& png, const std::string& name) {
+    std::lock_guard<std::mutex> l(g_mu);
+    g_pics.push_back({png, name});
+    while (g_pics.size() > 12) { g_pics.erase(g_pics.begin()); g_picBase++; }
+}
 
 uint64_t held(int player) {
     if (player < 0 || player > 3) return 0;

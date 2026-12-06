@@ -9,5 +9,7 @@ bool start(std::string& url, std::string& err);  // starts the server (once); ur
 void stop();
 bool running();
 int phones();                 // connected phones
-uint64_t held(int player);    // Switch-layout buttons (HidNpadButton_*) a phone holds for player 0-3
+uint64_t held(int player);
+// Pictures for the phone: the newest 12 PNGs, shown at <url>/pics (tap and hold to save).
+void addPicture(const std::string& png, const std::string& name);    // Switch-layout buttons (HidNpadButton_*) a phone holds for player 0-3
 }  // namespace phonepad

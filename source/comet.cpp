@@ -951,6 +951,48 @@ static void writeResumeInfo() {
     if (small) SDL_FreeSurface(small);
 }
 
+
+// A resume point made without quitting: when the Switch's Home button is pressed (or the system
+// takes the screen) and when the battery is nearly empty, so a dead battery or a closed app never
+// loses the session. Lumrift's Continue picks it up, on this device or another.
+static bool g_safetyReady = false;  // only once the game (and any resume point) is running
+static Uint32 g_safetyLast = 0;
+static void safetySave(const char* why) {
+    if (!g_safetyReady || (g_safetyLast && SDL_GetTicks() - g_safetyLast < 20000)) return;
+    g_safetyLast = SDL_GetTicks();
+    saveSram();
+    bool ok = saveState(-1);
+    if (ok) writeResumeInfo();
+    logLine("safety resume point (%s): %s", why, ok ? "saved" : "failed");
+    if (ok && strcmp(why, "battery") == 0) toast("Battery low: saved a resume point");
+}
+
+// Battery: checked every 30 seconds; at 5% or less and not charging, save once.
+static void batteryCheck() {
+    static Uint32 next = 0;
+    static bool done = false;
+    if (done || SDL_GetTicks() < next) return;
+    next = SDL_GetTicks() + 30000;
+    int pct = 100;
+    bool charging = true;
+#ifdef COMET_PC
+    SDL_PowerState st = SDL_GetPowerInfo(nullptr, &pct);
+    charging = st != SDL_POWERSTATE_ON_BATTERY;
+#else
+    u32 p = 100;
+    PsmChargerType ct = PsmChargerType_Unconnected;
+    if (R_FAILED(psmGetBatteryChargePercentage(&p))) return;
+    psmGetChargerType(&ct);
+    pct = (int)p;
+    charging = ct != PsmChargerType_Unconnected;
+#endif
+    if (!charging && pct >= 0 && pct <= 5) {
+        done = true;
+        g_safetyLast = 0;
+        safetySave("battery");
+    }
+}
+
 static bool loadState(int slot) {
     std::vector<uint8_t> d;
     if (!readFile(statePath(slot), d)) return false;
@@ -1409,10 +1451,71 @@ static void playerOrderMenu() {
 }
 #endif
 
-// Phone as a controller: a QR code to scan with a phone on the same Wi-Fi.
-static void phoneMenu() {
+
+// --- pictures ---------------------------------------------------------------------------------
+// A PNG of the game as it is now (no menu): saved in screenshots/ and offered to a phone.
+static void pngChunk(std::string& out, const char* type, const std::string& data) {
+    uint32_t n = (uint32_t)data.size();
+    char len[4] = {(char)(n >> 24), (char)(n >> 16), (char)(n >> 8), (char)n};
+    out.append(len, 4);
+    std::string td = std::string(type, 4) + data;
+    out += td;
+    uLong c = crc32(0L, (const Bytef*)td.data(), (uInt)td.size());
+    char cc[4] = {(char)(c >> 24), (char)(c >> 16), (char)(c >> 8), (char)c};
+    out.append(cc, 4);
+}
+
+static std::string encodePng(const uint8_t* argb, int w, int h, int pitch) {
+    std::string raw;
+    raw.reserve((size_t)h * (w * 3 + 1));
+    for (int y = 0; y < h; y++) {
+        raw += (char)0;
+        const uint32_t* row = (const uint32_t*)(argb + (size_t)y * pitch);
+        for (int x = 0; x < w; x++) {
+            uint32_t p = row[x];
+            raw += (char)(p >> 16); raw += (char)(p >> 8); raw += (char)p;
+        }
+    }
+    uLongf zn = compressBound(raw.size());
+    std::string z(zn, '\0');
+    if (compress2((Bytef*)&z[0], &zn, (const Bytef*)raw.data(), raw.size(), 6) != Z_OK) return "";
+    z.resize(zn);
+    std::string out("\x89PNG\r\n\x1a\n", 8), ihdr;
+    uint32_t v[2] = {(uint32_t)w, (uint32_t)h};
+    for (uint32_t x : v) { ihdr += (char)(x >> 24); ihdr += (char)(x >> 16); ihdr += (char)(x >> 8); ihdr += (char)x; }
+    ihdr += std::string("\x08\x02\x00\x00\x00", 5);  // 8-bit RGB
+    pngChunk(out, "IHDR", ihdr);
+    pngChunk(out, "IDAT", z);
+    pngChunk(out, "IEND", "");
+    return out;
+}
+
+static bool takePicture() {
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(P.ren, &w, &h);
+    if (w <= 0 || h <= 0) return false;
+    drawGame();
+    std::vector<uint8_t> px((size_t)w * h * 4);
+    if (SDL_RenderReadPixels(P.ren, nullptr, SDL_PIXELFORMAT_ARGB8888, px.data(), w * 4) != 0) return false;
+    std::string png = encodePng(px.data(), w, h, w * 4);
+    if (png.empty()) return false;
+    char stamp[32];
+    time_t t = time(nullptr);
+    strftime(stamp, sizeof stamp, "%Y-%m-%d %H.%M.%S", localtime(&t));
+    std::string name = P.gameBase + " " + stamp + ".png";
+    std::string dir = std::string(ROOT) + "/screenshots";
+    mkdirs(dir);
+    writeFile(dir + "/" + name, png.data(), png.size());
+    phonepad::addPicture(png, name);
+    logLine("picture: %s (%dx%d)", name.c_str(), w, h);
+    return true;
+}
+
+// Phone as a controller (or, with pics, the pictures page): a QR code to scan with a phone on the same Wi-Fi.
+static void phoneMenu(bool pics = false) {
     std::string url, err;
     bool ok = phonepad::start(url, err);
+    if (ok && pics) url += "/pics";
     QrCode qr;
     if (ok) qrEncode(url, qr);
     while (appletMainLoop()) {
@@ -1423,7 +1526,7 @@ static void phoneMenu() {
         fill(0, 0, W, H, {8, 4, 20, 110});
         const int px = 150, pw = 980, ph = 520, py = (H - ph) / 2 - 20;
         drawPanel(px, py, pw, ph);
-        text(P.bigFont, "Phone as a controller", px + 44, py + 28, C_TEXT);
+        text(P.bigFont, pics ? "Picture saved" : "Phone as a controller", px + 44, py + 28, C_TEXT);
         if (!ok) {
             text(P.font, err, px + 46, py + 100, C_DIM);
         } else {
@@ -1433,14 +1536,23 @@ static void phoneMenu() {
                 for (int x = 0; x < qr.size; x++)
                     if (qr.at(x, y)) fill(qx + (x + 4) * cell, qy + (y + 4) * cell, cell, cell, {0, 0, 0, 255});
             const int tw = pw - qs - 140;
-            text(P.font, "1. Put your phone on the same Wi-Fi.", px + 46, py + 110, C_TEXT);
-            text(P.font, "2. Scan the code with its camera.", px + 46, py + 160, C_TEXT);
-            text(P.font, "3. Turn it sideways: it's the next player.", px + 46, py + 210, C_TEXT);
+            if (pics) {
+                textClipped(P.font, "1. Phone on the same Wi-Fi.", px + 46, py + 110, tw, C_TEXT);
+                textClipped(P.font, "2. Scan the code.", px + 46, py + 160, tw, C_TEXT);
+                textClipped(P.font, "3. Tap and hold to save it.", px + 46, py + 210, tw, C_TEXT);
+                textClipped(P.font, url, px + 46, py + 290, tw, C_DIM);
+                textClipped(P.font, "Your last 12 pictures are there.", px + 46, py + 340, tw, C_DIM);
+                textClipped(P.font, "Also saved on this device.", px + 46, py + 390, tw, C_DIM);
+            } else {
+            textClipped(P.font, "1. Phone on the same Wi-Fi.", px + 46, py + 110, tw, C_TEXT);
+            textClipped(P.font, "2. Scan the code.", px + 46, py + 160, tw, C_TEXT);
+            textClipped(P.font, "3. Turn it sideways to play.", px + 46, py + 210, tw, C_TEXT);
             textClipped(P.font, url, px + 46, py + 290, tw, C_DIM);
             int n = phonepad::phones();
             text(P.font, n ? std::to_string(n) + (n == 1 ? " phone connected" : " phones connected") : "Waiting for a phone...",
                  px + 46, py + 340, n ? C_ACCENT : C_DIM);
-            text(P.font, "Up to three phones: players 2, 3 and 4.", px + 46, py + 390, C_DIM);
+            textClipped(P.font, "Up to 3 phones: players 2 to 4.", px + 46, py + 390, tw, C_DIM);
+            }
         }
         text(P.font, "B  Back", W / 2, py + ph + 18, C_TEXT, true);
         SDL_RenderPresent(P.ren);
@@ -1541,7 +1653,7 @@ static MenuResult pauseMenu() {
     int sel = 0;
     MenuResult result = MENU_RESUME;
     bool open = true;
-    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_RESET, M_QUIT, M_COUNT };
+    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_RESET, M_QUIT, M_COUNT };
     // Wait for the menu combo to be released so it doesn't act straight away.
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
     while (open && appletMainLoop()) {
@@ -1579,6 +1691,10 @@ static MenuResult pauseMenu() {
                     break;
                 case M_CHEATS: cheatMenu(); break;
                 case M_CONTROLS: controlsMenu(); break;
+                case M_PICTURE:
+                    if (takePicture()) phoneMenu(true);
+                    else toast("Couldn't take the picture");
+                    break;
                 case M_ACHIEVEMENTS:
                     if (ra::active()) achievementsMenu();
                     else toast("Sign in to RetroAchievements in Lumrift's Settings");
@@ -1600,9 +1716,9 @@ static MenuResult pauseMenu() {
 
         drawGame();
         fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, rowH = 47;
-        int ph = 138 + M_COUNT * rowH + 12;
-        int py = (H - ph) / 2 - 16;
+        const int px = 150, pw = 980, rowH = 40;
+        int ph = 128 + M_COUNT * rowH + 10;
+        int py = std::max(4, (H - ph) / 2 - 16);
         drawPanel(px, py, pw, ph);
         textClipped(P.bigFont, P.gameBase, px + 44, py + 22, pw - 88, C_TEXT);
         text(P.font, P.sys.library_name ? P.sys.library_name : COMET_CORE, px + 46, py + 74, C_DIM);
@@ -1617,14 +1733,14 @@ static MenuResult pauseMenu() {
         vals[M_CONTROLS] = RM.game ? "This game's layout" : RM.custom ? "Custom" : G.swapAB ? "A and B swapped" : "Default";
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
         const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", TXT_REWIND,
-                                       "Screen", "Size", "Cheats & GameShark", "Achievements", "Controls", "Reset game", "Quit to Lumrift"};
+                                       "Screen", "Size", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Reset game", "Quit to Lumrift"};
         for (int i = 0; i < M_COUNT; i++) {
-            int y = py + 122 + i * rowH;
-            if (i == sel) fill(px + 30, y - 5, pw - 60, rowH - 4, C_HILITE);
+            int y = py + 114 + i * rowH;
+            if (i == sel) fill(px + 30, y - 4, pw - 60, rowH - 3, C_HILITE);
             text(P.font, labels[i], px + 48, y, C_TEXT);
             if (!vals[i].empty()) textRight(P.font, vals[i], px + pw - 50, y, C_TEXT);
         }
-        text(P.font, "B  Resume       A  Select", W / 2, py + ph + 16, C_TEXT, true);
+        text(P.font, "B  Resume       A  Select", W / 2, py + ph + 8, C_TEXT, true);
         drawToast();
         drawBanner();
         SDL_RenderPresent(P.ren);
@@ -1890,6 +2006,10 @@ int main(int argc, char** argv) {
         // The resume point (made here or on another device, Cloud saves bring it over) is loaded
         // once the game has run a few frames: some emulators (N64) can't take a state before.
         bool resumePending = resume && exists(statePath(-1));
+#ifndef COMET_PC
+        psmInitialize();
+        bool wasFocused = true;
+#endif
         ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
         logLine("achievements: %s", ra::signedIn() ? "signing in" : "off (not signed in)");
 
@@ -1953,6 +2073,13 @@ int main(int argc, char** argv) {
                 RW.reset();
                 ra::reset();
             }
+            if (!resumePending && g_frame >= 3) g_safetyReady = true;
+            batteryCheck();
+#ifndef COMET_PC
+            bool focused = appletGetFocusState() == AppletFocusState_InFocus;
+            if (wasFocused && !focused) safetySave("home");
+            wasFocused = focused;
+#endif
             rumbleApply();
             drawGame();
             drawToast();
@@ -1975,6 +2102,10 @@ int main(int argc, char** argv) {
             }
         }
         logLine("quitting");
+        g_safetyReady = false;
+#ifndef COMET_PC
+        psmExit();
+#endif
         rumbleApply(true);
         phonepad::stop();
         saveSram();
