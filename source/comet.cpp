@@ -28,6 +28,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <ctime>
 #include <cmath>
 #include <cstdlib>
 #include <cstdarg>
@@ -923,6 +924,31 @@ static bool saveState(int slot) {
     return ok && writeFile(statePath(slot), d.data(), n);
 }
 
+// Next to the resume point: where it was made ("<game>.auto.from": platform and time), for
+// Lumrift's Continue row ("From your PC"), and a small picture of the moment ("<game>.auto.bmp").
+static void drawGame();
+static void writeResumeInfo() {
+    char from[96];
+#ifdef COMET_PC
+    const char* platform = "PC";
+#else
+    const char* platform = "Switch";
+#endif
+    int n = snprintf(from, sizeof from, "%s\t%lld\n", platform, (long long)time(nullptr));
+    writeFile(statePath(-1) + ".from", from, n);
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(P.ren, &w, &h);
+    if (w <= 0 || h <= 0) return;
+    drawGame();  // the game as it was, without the menu
+    SDL_Surface* full = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    SDL_Surface* small = SDL_CreateRGBSurfaceWithFormat(0, 320, 180, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (full && small && SDL_RenderReadPixels(P.ren, nullptr, SDL_PIXELFORMAT_ARGB8888, full->pixels, full->pitch) == 0 &&
+        SDL_BlitScaled(full, nullptr, small, nullptr) == 0)
+        SDL_SaveBMP(small, (statePath(-1) + ".bmp").c_str());
+    if (full) SDL_FreeSurface(full);
+    if (small) SDL_FreeSurface(small);
+}
+
 static bool loadState(int slot) {
     std::vector<uint8_t> d;
     if (!readFile(statePath(slot), d)) return false;
@@ -1673,9 +1699,11 @@ static std::string loadGame(const std::string& path) {
 
 int main(int argc, char** argv) {
     std::string game, ret = DEFAULT_RETURN, corePath;
+    bool resume = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--return" && i + 1 < argc) ret = argv[++i];
+        else if (a == "--resume") resume = true;  // Lumrift's Continue: start from the resume point
         else if ((a == "-L" || a == "--core") && i + 1 < argc) corePath = argv[++i];  // PC: the core file
         else if (game.empty()) game = a;
     }
@@ -1812,6 +1840,12 @@ int main(int argc, char** argv) {
         remapLoad();
         loadCheats();
         toast(TXT_MENU_HINT);
+        if (resume && exists(statePath(-1))) {
+            // The resume point, made on this device or on another one (Cloud saves bring it over).
+            bool ok = loadState(-1);
+            logLine("resume point: %s", ok ? "loaded" : "couldn't be loaded");
+            toast(ok ? "Continued where you left off" : "Couldn't continue from the resume point: started the game fresh");
+        }
         ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
         logLine("achievements: %s", ra::signedIn() ? "signing in" : "off (not signed in)");
 
@@ -1890,7 +1924,7 @@ int main(int argc, char** argv) {
         rumbleApply(true);
         saveSram();
         logLine("saving the resume state");
-        saveState(-1);  // so a launcher can offer "continue where you left off"
+        if (saveState(-1)) writeResumeInfo();  // so Lumrift can offer "continue where you left off", on any device
         ra::shutdown();
         // Sound off first: if a core fails while closing, SDL's sound thread isn't left running.
         if (P.audio) {
