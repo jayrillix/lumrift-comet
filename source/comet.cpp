@@ -1887,12 +1887,9 @@ int main(int argc, char** argv) {
         remapLoad();
         loadCheats();
         toast(TXT_MENU_HINT);
-        if (resume && exists(statePath(-1))) {
-            // The resume point, made on this device or on another one (Cloud saves bring it over).
-            bool ok = loadState(-1);
-            logLine("resume point: %s", ok ? "loaded" : "couldn't be loaded");
-            toast(ok ? "Continued where you left off" : "Couldn't continue from the resume point: started the game fresh");
-        }
+        // The resume point (made here or on another device, Cloud saves bring it over) is loaded
+        // once the game has run a few frames: some emulators (N64) can't take a state before.
+        bool resumePending = resume && exists(statePath(-1));
         ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
         logLine("achievements: %s", ra::signedIn() ? "signing in" : "off (not signed in)");
 
@@ -1947,6 +1944,14 @@ int main(int argc, char** argv) {
                     queueAudio(P.audioBuf.data(), P.audioBuf.size() / 2);
                     P.audioBuf.clear();
                 }
+            }
+            if (resumePending && g_frame >= 3) {
+                resumePending = false;
+                bool ok = loadState(-1);
+                logLine("resume point: %s", ok ? "loaded" : "couldn't be loaded");
+                toast(ok ? "Continued where you left off" : "Couldn't continue from the resume point: started the game fresh");
+                RW.reset();
+                ra::reset();
             }
             rumbleApply();
             drawGame();
