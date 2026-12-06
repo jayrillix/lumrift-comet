@@ -227,11 +227,60 @@ static void openPads() {
     }
 }
 
+void pcRumble(int player, uint16_t strong, uint16_t weak) {
+    if (player < 0 || player > 3 || !g_pads[player]) return;
+    SDL_GameControllerRumble(g_pads[player], strong, weak, 1000);  // re-sent while it lasts
+}
+
+std::vector<std::string> pcPadNames() {
+    std::vector<std::string> n(4);
+    for (int i = 0; i < 4; i++)
+        if (g_pads[i]) {
+            const char* s = SDL_GameControllerName(g_pads[i]);
+            n[i] = s ? s : "Controller";
+        }
+    return n;
+}
+
+int pcPadPressedSouth() {
+    static bool was[4];
+    int who = -1;
+    for (int i = 0; i < 4; i++) {
+        bool now = g_pads[i] && SDL_GameControllerGetButton(g_pads[i], SDL_CONTROLLER_BUTTON_A);
+        if (now && !was[i] && who < 0) who = i;
+        was[i] = now;
+    }
+    return who;
+}
+
+void pcMovePad(int from, int to) {
+    if (from < 0 || from > 3 || to < 0 || to > 3 || from == to) return;
+    std::swap(g_pads[from], g_pads[to]);
+}
+
+// More controllers than SDL knows by itself: the community list (SDL_GameControllerDB) ships
+// next to Milky Way as gamecontrollerdb.txt; a copy in the Lumrift folder wins, for new pads.
+static void loadControllerDb() {
+    std::string base = pcBase();
+    for (const std::string& f : {base + "/config/lumrift/gamecontrollerdb.txt", base + "/gamecontrollerdb.txt"}) {
+        int n = SDL_GameControllerAddMappingsFromFile(f.c_str());
+        if (n > 0) {
+            if (g_pcLog) {
+                char line[512];
+                snprintf(line, sizeof line, "controller list: %d controllers from %s", n, f.c_str());
+                g_pcLog(line);
+            }
+            break;
+        }
+    }
+}
+
 bool appletMainLoop() {
     static bool started = false;
     if (!started) {
         started = true;
         SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+        loadControllerDb();
         openPads();
     }
     SDL_Event e;
