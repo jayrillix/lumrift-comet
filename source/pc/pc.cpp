@@ -327,7 +327,8 @@ void padUpdate(PadState* p) {
         };
         for (auto& m : MAP)
             if (SDL_GameControllerGetButton(c, m.sdl)) b |= m.nx;
-        if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_GUIDE)) b |= HidNpadButton_Plus | HidNpadButton_Minus;
+        // The Xbox button isn't used: Windows keeps it for its own Game Bar and task switcher, which
+        // popped up over Comet when it opened the menu. View + Menu opens Comet's menu.
         if (SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 0x4000) b |= HidNpadButton_ZL;
         if (SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 0x4000) b |= HidNpadButton_ZR;
         p->sticks[0] = {axis(c, SDL_CONTROLLER_AXIS_LEFTX), (int16_t)-axis(c, SDL_CONTROLLER_AXIS_LEFTY)};
