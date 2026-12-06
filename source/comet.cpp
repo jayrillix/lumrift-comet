@@ -921,16 +921,24 @@ static void saveSram() {
 // The save state buffer is made once, near the start (stateBuffer() after the first frames),
 // and kept: by the time a player quits, a big game can have used nearly all the memory, and asking
 // for 16 MB then failed and crashed Comet on the way back to Lumrift (Castlevania, Harvest Moon 64).
-static std::vector<uint8_t> g_stateBuf;
+// (Plain malloc: the Switch build has C++ exceptions off, so a failed allocation is a return value.)
+struct StateBuf {
+    uint8_t* p = nullptr;
+    size_t cap = 0;
+    uint8_t* data() { return p; }
+};
+static StateBuf g_stateBuf;
 static bool stateBuffer(size_t n) {
-    if (g_stateBuf.size() >= n) return true;
-    try {
-        g_stateBuf.resize(n + n / 8);  // a little room in case the state grows
-        return true;
-    } catch (const std::bad_alloc&) {
+    if (g_stateBuf.cap >= n) return true;
+    size_t want = n + n / 8;  // a little room in case the state grows
+    uint8_t* q = (uint8_t*)realloc(g_stateBuf.p, want);
+    if (!q) {
         logLine("not enough memory for a save state (%u KB)", (unsigned)(n >> 10));
         return false;
     }
+    g_stateBuf.p = q;
+    g_stateBuf.cap = want;
+    return true;
 }
 
 static bool saveState(int slot) {
@@ -1038,18 +1046,9 @@ struct Rewind {
     static const size_t BUDGET = 48u << 20;
 
     void reset() { ring.clear(); bytes = head = count = 0; }
-    bool off = false;  // turned off for this game when memory ran out
+    bool off = false;  // turned off for this game when memory ran out (see outOfMemory)
     void capture() {
         if (off) return;
-        try { captureNow(); } catch (const std::bad_alloc&) {
-            off = true;
-            reset();
-            ring.shrink_to_fit();
-            std::vector<uint8_t>().swap(raw);
-            logLine("rewind off for this game: out of memory");
-        }
-    }
-    void captureNow() {
         size_t n = retro_serialize_size();
         if (!n) return;
         every = n > (512u << 10) ? 8 : n > (128u << 10) ? 4 : 2;
@@ -2032,6 +2031,20 @@ int main(int argc, char** argv) {
         P.audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);  // SDL converts to the Switch's rate
         // If anything ever goes badly wrong, stop the sound thread before leaving: left running, it
         // went on into freed code and turned a clean exit back to Lumrift into a Switch crash.
+        // Memory running out mid-game: give back the rewind history first (often ~48 MB) and turn
+        // rewind off for this game, instead of crashing. Only if there's nothing left to give does
+        // it become a fatal error (handled just below).
+        std::set_new_handler([] {
+            if (!RW.ring.empty() || !RW.raw.empty()) {
+                std::vector<std::vector<uint8_t>>().swap(RW.ring);
+                std::vector<uint8_t>().swap(RW.raw);
+                RW.bytes = RW.head = RW.count = 0;
+                RW.off = true;
+                logLine("memory ran low: rewind turned off for this game");
+                return;  // the allocation is tried again
+            }
+            std::set_new_handler(nullptr);
+        });
         std::set_terminate([] {
             logLine("fatal error: closing");
             if (P.audio) { SDL_PauseAudioDevice(P.audio, 1); SDL_CloseAudioDevice(P.audio); P.audio = 0; }
