@@ -22,7 +22,7 @@ CXXFLAGS := $(FLAGS) -std=gnu++17
 CFLAGS := $(FLAGS) -std=gnu11 -Wno-unused-function
 
 RC_SRC := $(wildcard rc/src/*.c rc/src/rcheevos/*.c rc/src/rhash/*.c rc/src/rapi/*.c)
-OBJ := obj-pc/comet.o obj-pc/achievements.o obj-pc/pc.o $(patsubst rc/src/%.c,obj-pc/rc/%.o,$(RC_SRC))
+OBJ := obj-pc/comet.o obj-pc/achievements.o obj-pc/pc.o obj-pc/phonepad.o obj-pc/qr.o $(patsubst rc/src/%.c,obj-pc/rc/%.o,$(RC_SRC))
 
 $(TARGET): $(OBJ)
 	$(CXX) $(OBJ) -o $@ $(shell pkg-config --libs $(PKGS)) $(PLATFORM_LIBS)

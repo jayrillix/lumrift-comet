@@ -3,6 +3,8 @@
 // buttons by position, plus the keyboard for player 1.
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <string>
+#include <vector>
 #include <SDL2/SDL.h>
 #include <cstdint>
 #include <cstdio>
@@ -47,6 +49,11 @@ inline uint64_t padGetButtons(const PadState* p) { return p->cur; }
 inline uint64_t padGetButtonsDown(const PadState* p) { return p->cur & ~p->prev; }
 inline HidAnalogStickState padGetStickPos(const PadState* p, int i) { return p->sticks[i ? 1 : 0]; }
 inline bool padIsConnected(const PadState* p) { return p->connected; }
+// Controllers on a PC: rumble, names in player order, and moving one to another player.
+void pcRumble(int player, uint16_t strong, uint16_t weak);
+std::vector<std::string> pcPadNames();
+int pcPadPressedSouth();  // the player whose controller's bottom button was just pressed, or -1
+void pcMovePad(int from, int to);
 
 // Window events; false once the window is closed.
 bool appletMainLoop();

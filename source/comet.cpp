@@ -28,6 +28,7 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <ctime>
 #include <cmath>
 #include <cstdlib>
 #include <cstdarg>
@@ -39,6 +40,8 @@
 
 #include "libretro.h"
 #include "achievements.h"
+#include "phonepad.h"
+#include "qr.h"
 #ifdef COMET_PC
 #include "pc/core_dl.h"
 #endif
@@ -509,6 +512,148 @@ static const struct {
 
 static void inputPollCb() {}
 
+// --- button layouts ----------------------------------------------------------------------------
+// Which physical button (an entry of BUTTONS, by position) presses each RetroPad button, and which
+// ones repeat by themselves while held (turbo). Saved for every game of a system
+// (remaps/<core>.ini, which Lumrift syncs to your other devices through your account) or for one
+// game (games/<core>/<game>.remap, which wins). The line is "layout = <16 hex bytes>:<turbo mask>".
+static const int NBUTTONS = (int)(sizeof(BUTTONS) / sizeof(BUTTONS[0]));
+static struct {
+    uint8_t src[16];       // RetroPad id -> BUTTONS index (0xff: nothing)
+    uint16_t turbo = 0;    // RetroPad ids that repeat while held
+    bool game = false;     // this game's own layout (otherwise the system's)
+    bool custom = false;   // differs from the default
+} RM;
+static unsigned g_frame = 0;  // counts shown frames (turbo's rhythm)
+
+static void remapDefault() {
+    for (int r = 0; r < 16; r++) {
+        RM.src[r] = 0xff;
+        for (int i = 0; i < NBUTTONS; i++)
+            if ((int)BUTTONS[i].id == r) RM.src[r] = (uint8_t)i;
+    }
+    RM.turbo = 0;
+}
+
+static std::string remapSystemPath() { return std::string(ROOT) + "/remaps/" + COMET_CORE + ".ini"; }
+static std::string remapGamePath();
+
+static bool remapParse(const std::string& path) {
+    std::vector<uint8_t> d;
+    if (!readFile(path, d)) return false;
+    std::string t(d.begin(), d.end());
+    size_t p = t.find("layout = ");
+    if (p == std::string::npos) return false;
+    std::string v = t.substr(p + 9, 37);
+    if (v.size() < 37 || v[32] != ':') return false;
+    for (int r = 0; r < 16; r++) {
+        unsigned b = (unsigned)strtoul(v.substr(r * 2, 2).c_str(), nullptr, 16);
+        RM.src[r] = b < (unsigned)NBUTTONS ? (uint8_t)b : 0xff;
+    }
+    RM.turbo = (uint16_t)strtoul(v.substr(33, 4).c_str(), nullptr, 16);
+    return true;
+}
+
+static void remapLoad() {
+    remapDefault();
+    RM.game = remapParse(remapGamePath());
+    if (!RM.game && !remapParse(remapSystemPath())) remapDefault();
+    uint8_t def[16];
+    uint16_t t = RM.turbo;
+    memcpy(def, RM.src, 16);
+    remapDefault();
+    RM.custom = memcmp(def, RM.src, 16) != 0 || t != 0;
+    memcpy(RM.src, def, 16);
+    RM.turbo = t;
+}
+
+static void remapSave() {
+    char line[64];
+    int n = 0;
+    for (int r = 0; r < 16; r++) n += snprintf(line + n, sizeof line - n, "%02x", RM.src[r]);
+    snprintf(line + n, sizeof line - n, ":%04x", RM.turbo);
+    std::string body = std::string("# Lumrift Comet button layout (Controls in the pause menu)\nlayout = ") + line + "\n";
+    if (RM.game) {
+        mkdirs(std::string(ROOT) + "/games/" + COMET_CORE);
+        writeFile(remapGamePath(), body.data(), body.size());
+    } else {
+        mkdirs(std::string(ROOT) + "/remaps");
+        writeFile(remapSystemPath(), body.data(), body.size());
+    }
+}
+
+// The RetroPad buttons a set of physical buttons presses, with the layout and turbo applied.
+static uint16_t retroMaskOf(uint64_t h) {
+    uint16_t m = 0;
+    bool turboOn = (g_frame / 3) % 2 == 0;  // ten presses a second at 60 fps
+    for (int r = 0; r < 16; r++) {
+        uint8_t i = RM.src[r];
+        if (i >= NBUTTONS || !(h & BUTTONS[i].nx)) continue;
+        if ((RM.turbo & (1u << r)) && !turboOn) continue;
+        m |= (uint16_t)(1u << r);
+    }
+    return m;
+}
+
+// What the core calls each button (from its input descriptors), for the Controls menu.
+static std::string g_buttonNames[16];
+static void noteDescriptors(const retro_input_descriptor* d) {
+    for (; d && d->description; d++)
+        if (d->port == 0 && (d->device & RETRO_DEVICE_MASK) == RETRO_DEVICE_JOYPAD && d->id < 16 && g_buttonNames[d->id].empty())
+            g_buttonNames[d->id] = d->description;
+}
+
+// --- rumble ------------------------------------------------------------------------------------
+static uint16_t g_rumble[4][2];  // [port][strong, weak], as the core last asked
+static uint16_t g_rumbleSent[4][2];
+#ifndef COMET_PC
+static HidVibrationDeviceHandle g_vib[4][2];
+static u32 g_vibStyle[4];
+#endif
+
+static bool RETRO_CALLCONV rumbleSet(unsigned port, enum retro_rumble_effect effect, uint16_t strength) {
+    if (port > 3 || (effect != RETRO_RUMBLE_STRONG && effect != RETRO_RUMBLE_WEAK)) return false;
+    g_rumble[port][effect == RETRO_RUMBLE_STRONG ? 0 : 1] = strength;
+    return true;
+}
+
+// Sends rumble changes to the controllers (once a frame). stop: everything off (menus, quitting).
+static void rumbleApply(bool stop = false) {
+    for (int p = 0; p < 4; p++) {
+        uint16_t strong = stop ? 0 : g_rumble[p][0], weak = stop ? 0 : g_rumble[p][1];
+#ifdef COMET_PC
+        static Uint32 refreshed[4];
+        bool on = strong || weak;
+        if (strong == g_rumbleSent[p][0] && weak == g_rumbleSent[p][1] && !(on && SDL_GetTicks() - refreshed[p] > 400)) continue;
+        refreshed[p] = SDL_GetTicks();
+        pcRumble(p, strong, weak);
+#else
+        if (strong == g_rumbleSent[p][0] && weak == g_rumbleSent[p][1]) continue;
+        // Player 1 may be handheld; the others are Pro Controllers or Joy-Con pairs.
+        u32 style = padGetStyleSet(&P.pads[p]);
+        if (!style) { g_rumbleSent[p][0] = strong; g_rumbleSent[p][1] = weak; continue; }
+        if (style != g_vibStyle[p]) {
+            HidNpadIdType id = (p == 0 && (style & HidNpadStyleTag_NpadHandheld)) ? HidNpadIdType_Handheld : (HidNpadIdType)(HidNpadIdType_No1 + p);
+            HidNpadStyleTag tag = (style & HidNpadStyleTag_NpadHandheld) ? HidNpadStyleTag_NpadHandheld
+                                : (style & HidNpadStyleTag_NpadFullKey) ? HidNpadStyleTag_NpadFullKey : HidNpadStyleTag_NpadJoyDual;
+            if (R_FAILED(hidInitializeVibrationDevices(g_vib[p], tag == HidNpadStyleTag_NpadFullKey ? 1 : 2, id, tag))) continue;
+            g_vibStyle[p] = style;
+        }
+        int n = (g_vibStyle[p] & HidNpadStyleTag_NpadFullKey) && !(g_vibStyle[p] & HidNpadStyleTag_NpadHandheld) ? 1 : 2;
+        HidVibrationValue v[2];
+        for (int k = 0; k < 2; k++) {
+            v[k].amp_low = strong / 65535.f;
+            v[k].freq_low = 160.f;
+            v[k].amp_high = weak / 65535.f;
+            v[k].freq_high = 320.f;
+        }
+        hidSendVibrationValues(g_vib[p], v, n);
+#endif
+        g_rumbleSent[p][0] = strong;
+        g_rumbleSent[p][1] = weak;
+    }
+}
+
 // Systems whose games read a real analog stick. On every other system the left stick moves like
 // the D-pad, as it does in Lumrift's built-in engine.
 static bool analogCore() {
@@ -541,25 +686,15 @@ static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsi
     if (port == 0 && G.hotkeys) h &= ~(uint64_t)(HidNpadButton_ZL | HidNpadButton_ZR);  // they rewind / fast-forward
     device &= RETRO_DEVICE_MASK;
     if (device == RETRO_DEVICE_JOYPAD) {
-        if (id == RETRO_DEVICE_ID_JOYPAD_MASK) {
-            int16_t m = 0;
-            for (auto& b : BUTTONS)
-                if (h & b.nx) m |= (int16_t)(1 << b.id);
-            return m;
-        }
-        for (auto& b : BUTTONS)
-            if (b.id == id) return (h & b.nx) ? 1 : 0;
-        return 0;
+        uint16_t m = retroMaskOf(h);
+        if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)m;
+        return id < 16 && (m & (1u << id)) ? 1 : 0;
     }
 #ifdef COMET_PC
     if (device == RETRO_DEVICE_KEYBOARD) return port == 0 && pcKeyHeld(id) ? 1 : 0;  // computer systems
 #endif
     if (device == RETRO_DEVICE_ANALOG) {
-        if (index == RETRO_DEVICE_INDEX_ANALOG_BUTTON) {
-            for (auto& b : BUTTONS)
-                if (b.id == id) return (h & b.nx) ? 0x7fff : 0;
-            return 0;
-        }
+        if (index == RETRO_DEVICE_INDEX_ANALOG_BUTTON) return id < 16 && (retroMaskOf(h) & (1u << id)) ? 0x7fff : 0;
         const HidAnalogStickState& s = P.sticks[port][index == RETRO_DEVICE_INDEX_ANALOG_RIGHT ? 1 : 0];
         int v = id == RETRO_DEVICE_ID_ANALOG_X ? s.x : -s.y;  // libretro: +y is down
         return (int16_t)std::clamp(v, -0x7fff, 0x7fff);
@@ -684,8 +819,13 @@ static bool envCb(unsigned cmd, void* data) {
                 }
             return true;
         }
-        case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
         case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
+            noteDescriptors((const retro_input_descriptor*)data);
+            return true;
+        case RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE:
+            ((retro_rumble_interface*)data)->set_rumble_state = rumbleSet;
+            return true;
+        case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
         case RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO:
             return true;  // noted, nothing to do (these aren't memory maps: reading them as one crashed N64)
         case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
@@ -750,6 +890,7 @@ static std::string statePath(int slot) {
 }
 
 static std::string gameIniPath() { return std::string(ROOT) + "/games/" + COMET_CORE + "/" + P.gameBase + ".ini"; }
+static std::string remapGamePath() { return std::string(ROOT) + "/games/" + COMET_CORE + "/" + P.gameBase + ".remap"; }
 
 static void saveGameSettings() {
     mkdirs(std::string(ROOT) + "/games/" + COMET_CORE);
@@ -783,6 +924,31 @@ static bool saveState(int slot) {
     bool ok = retro_serialize(d.data(), n);
     menuContext();
     return ok && writeFile(statePath(slot), d.data(), n);
+}
+
+// Next to the resume point: where it was made ("<game>.auto.from": platform and time), for
+// Lumrift's Continue row ("From your PC"), and a small picture of the moment ("<game>.auto.bmp").
+static void drawGame();
+static void writeResumeInfo() {
+    char from[96];
+#ifdef COMET_PC
+    const char* platform = "PC";
+#else
+    const char* platform = "Switch";
+#endif
+    int n = snprintf(from, sizeof from, "%s\t%lld\n", platform, (long long)time(nullptr));
+    writeFile(statePath(-1) + ".from", from, n);
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(P.ren, &w, &h);
+    if (w <= 0 || h <= 0) return;
+    drawGame();  // the game as it was, without the menu
+    SDL_Surface* full = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    SDL_Surface* small = SDL_CreateRGBSurfaceWithFormat(0, 320, 180, 32, SDL_PIXELFORMAT_ARGB8888);
+    if (full && small && SDL_RenderReadPixels(P.ren, nullptr, SDL_PIXELFORMAT_ARGB8888, full->pixels, full->pitch) == 0 &&
+        SDL_BlitScaled(full, nullptr, small, nullptr) == 0)
+        SDL_SaveBMP(small, (statePath(-1) + ".bmp").c_str());
+    if (full) SDL_FreeSurface(full);
+    if (small) SDL_FreeSurface(small);
 }
 
 static bool loadState(int slot) {
@@ -1139,6 +1305,236 @@ static void achievementsMenu() {
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
 }
 
+// --- Controls ----------------------------------------------------------------------------------
+static const char* RETRO_NAMES[16] = {"B", "Y", "Select", "Start", "Up", "Down", "Left", "Right",
+                                      "A", "X", "L", "R", "L2", "R2", "L3", "R3"};
+
+// A physical button's name, as printed on this device's controller.
+static std::string physName(int i) {
+    if (i < 0 || i >= NBUTTONS) return "None";
+    uint64_t nx = BUTTONS[i].nx;
+#ifdef COMET_PC
+    // Xbox-style pads by position (the Switch's B is the bottom button: Xbox A).
+    static const struct { uint64_t nx; const char* n; } PC[] = {
+        {HidNpadButton_B, "A (bottom)"}, {HidNpadButton_A, "B (right)"}, {HidNpadButton_Y, "X (left)"}, {HidNpadButton_X, "Y (top)"},
+        {HidNpadButton_L, "LB"}, {HidNpadButton_R, "RB"}, {HidNpadButton_ZL, "LT"}, {HidNpadButton_ZR, "RT"},
+        {HidNpadButton_Minus, "View"}, {HidNpadButton_Plus, "Menu"}, {HidNpadButton_StickL, "Left stick press"},
+        {HidNpadButton_StickR, "Right stick press"}, {HidNpadButton_Up, "D-pad up"}, {HidNpadButton_Down, "D-pad down"},
+        {HidNpadButton_Left, "D-pad left"}, {HidNpadButton_Right, "D-pad right"}};
+#else
+    static const struct { uint64_t nx; const char* n; } PC[] = {
+        {HidNpadButton_B, "B"}, {HidNpadButton_A, "A"}, {HidNpadButton_Y, "Y"}, {HidNpadButton_X, "X"},
+        {HidNpadButton_L, "L"}, {HidNpadButton_R, "R"}, {HidNpadButton_ZL, "ZL"}, {HidNpadButton_ZR, "ZR"},
+        {HidNpadButton_Minus, "Minus"}, {HidNpadButton_Plus, "Plus"}, {HidNpadButton_StickL, "Left stick press"},
+        {HidNpadButton_StickR, "Right stick press"}, {HidNpadButton_Up, "D-pad up"}, {HidNpadButton_Down, "D-pad down"},
+        {HidNpadButton_Left, "D-pad left"}, {HidNpadButton_Right, "D-pad right"}};
+#endif
+    for (auto& e : PC)
+        if (e.nx == nx) return e.n;
+    return "?";
+}
+
+// The physical buttons newly pressed on any controller (not swapped for menus).
+static uint64_t rawDown() {
+    uint64_t down = 0;
+    for (int i = 0; i < 4; i++) {
+        padUpdate(&P.pads[i]);
+        down |= padGetButtonsDown(&P.pads[i]);
+    }
+    return down;
+}
+
+// Waits for the button that should press "r": the first one pressed in the next five seconds.
+static void captureButton(int r, const std::string& name) {
+    while (appletMainLoop()) {  // let go of the button that opened this first
+        uint64_t held = 0;
+        for (int i = 0; i < 4; i++) { padUpdate(&P.pads[i]); held |= padGetButtons(&P.pads[i]); }
+        if (!held) break;
+        SDL_Delay(10);
+    }
+    Uint32 until = SDL_GetTicks() + 5000;
+    while (appletMainLoop() && SDL_GetTicks() < until) {
+        uint64_t d = rawDown();
+        for (int i = 0; i < NBUTTONS; i++)
+            if (d & BUTTONS[i].nx) {
+                RM.src[r] = (uint8_t)i;
+                return;
+            }
+        drawGame();
+        fill(0, 0, W, H, {8, 4, 20, 150});
+        const int pw = 760, ph = 220, px = (W - pw) / 2, py = (H - ph) / 2;
+        drawPanel(px, py, pw, ph);
+        text(P.bigFont, "Press a button", px + 44, py + 30, C_TEXT);
+        textClipped(P.font, "for " + name + "  (" + std::to_string((until - SDL_GetTicks()) / 1000 + 1) + ")", px + 46, py + 96, pw - 90, C_DIM);
+        text(P.font, "Wait to keep it as it was", px + 46, py + 146, C_DIM);
+        SDL_RenderPresent(P.ren);
+#ifdef COMET_PC
+        SDL_Delay(8);
+#endif
+    }
+}
+
+#ifdef COMET_PC
+// Which controller is which player: press the bottom button on each, in order.
+static void playerOrderMenu() {
+    int next = 0;
+    std::vector<std::string> names = pcPadNames();
+    while (appletMainLoop() && next < 4) {
+        uint64_t down;
+        readButtons(&down);
+        if (down & HidNpadButton_B) break;
+        int who = pcPadPressedSouth();
+        if (who >= 0) {
+            pcMovePad(who, next);
+            next++;
+            names = pcPadNames();
+        }
+        drawGame();
+        fill(0, 0, W, H, {8, 4, 20, 110});
+        const int px = 150, pw = 980, ph = 420, py = (H - ph) / 2 - 20;
+        drawPanel(px, py, pw, ph);
+        text(P.bigFont, "Player order", px + 44, py + 28, C_TEXT);
+        text(P.font, "Player " + std::to_string(next + 1) + ": press the bottom button (Xbox A) on its controller", px + 46, py + 82, C_DIM);
+        for (int i = 0; i < 4; i++) {
+            int y = py + 140 + i * 56;
+            if (i == next) fill(px + 30, y - 6, pw - 60, 50, C_HILITE);
+            text(P.font, "Player " + std::to_string(i + 1), px + 48, y + 2, C_TEXT);
+            textRight(P.font, i < (int)names.size() && !names[i].empty() ? names[i] : (i == 0 ? "Keyboard" : "None"), px + pw - 50, y + 2,
+                      i < next ? C_TEXT : C_DIM);
+        }
+        text(P.font, "B  Done", W / 2, py + ph + 18, C_TEXT, true);
+        SDL_RenderPresent(P.ren);
+    }
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
+}
+#endif
+
+// Phone as a controller: a QR code to scan with a phone on the same Wi-Fi.
+static void phoneMenu() {
+    std::string url, err;
+    bool ok = phonepad::start(url, err);
+    QrCode qr;
+    if (ok) qrEncode(url, qr);
+    while (appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        if (down & (HidNpadButton_B | HidNpadButton_A)) break;
+        drawGame();
+        fill(0, 0, W, H, {8, 4, 20, 110});
+        const int px = 150, pw = 980, ph = 520, py = (H - ph) / 2 - 20;
+        drawPanel(px, py, pw, ph);
+        text(P.bigFont, "Phone as a controller", px + 44, py + 28, C_TEXT);
+        if (!ok) {
+            text(P.font, err, px + 46, py + 100, C_DIM);
+        } else {
+            const int cell = std::max(4, 340 / std::max(1, qr.size + 8)), qs = (qr.size + 8) * cell, qx = px + pw - qs - 50, qy = py + 110;
+            fill(qx, qy, qs, qs, {255, 255, 255, 255});
+            for (int y = 0; y < qr.size; y++)
+                for (int x = 0; x < qr.size; x++)
+                    if (qr.at(x, y)) fill(qx + (x + 4) * cell, qy + (y + 4) * cell, cell, cell, {0, 0, 0, 255});
+            const int tw = pw - qs - 140;
+            text(P.font, "1. Put your phone on the same Wi-Fi.", px + 46, py + 110, C_TEXT);
+            text(P.font, "2. Scan the code with its camera.", px + 46, py + 160, C_TEXT);
+            text(P.font, "3. Turn it sideways: it's the next player.", px + 46, py + 210, C_TEXT);
+            textClipped(P.font, url, px + 46, py + 290, tw, C_DIM);
+            int n = phonepad::phones();
+            text(P.font, n ? std::to_string(n) + (n == 1 ? " phone connected" : " phones connected") : "Waiting for a phone...",
+                 px + 46, py + 340, n ? C_ACCENT : C_DIM);
+            text(P.font, "Up to three phones: players 2, 3 and 4.", px + 46, py + 390, C_DIM);
+        }
+        text(P.font, "B  Back", W / 2, py + ph + 18, C_TEXT, true);
+        SDL_RenderPresent(P.ren);
+    }
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
+}
+
+// Controls: swap A/B, the button layout (for this system or this game), turbo, player order.
+static void controlsMenu() {
+    enum { C_SWAP, C_SCOPE, C_PLAYERS, C_PHONE, C_RESET, C_FIRST };
+    int sel = 0, scroll = 0;
+    const int rows = 9, rowH = 50;
+    bool dirty = false;
+    while (appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        int n = C_FIRST + 16;
+        if (down & HidNpadButton_B) break;
+        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
+        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        if (down & HidNpadButton_L) sel = std::max(0, sel - rows);
+        if (down & HidNpadButton_R) sel = std::min(n - 1, sel + rows);
+        bool a = down & HidNpadButton_A;
+        bool side = down & (HidNpadButton_AnyLeft | HidNpadButton_AnyRight);
+        if (sel == C_SWAP && (a || side)) { G.swapAB = !G.swapAB; saveGameSettings(); }
+        if (sel == C_SCOPE && (a || side)) {
+            if (dirty) remapSave();  // keep what was changed where it was being changed
+            dirty = false;
+            RM.game = !RM.game;
+            // Switching to "this game" starts from the system's layout; back to the system's drops the game's own.
+            if (!RM.game) { remove(remapGamePath().c_str()); remapLoad(); }
+            else remapSave();
+        }
+#ifdef COMET_PC
+        if (sel == C_PLAYERS && a) playerOrderMenu();
+#else
+        if (sel == C_PLAYERS && a) {
+            HidLaControllerSupportArg arg;
+            hidLaCreateControllerSupportArg(&arg);
+            arg.hdr.player_count_max = 4;
+            HidLaControllerSupportResultInfo info;
+            hidLaShowControllerSupport(&info, &arg);  // the Switch's own "Change grip/order" screen
+        }
+#endif
+        if (sel == C_RESET && a) { remapDefault(); dirty = true; toast("Default buttons"); }
+        if (sel == C_PHONE && a) phoneMenu();
+        if (sel >= C_FIRST) {
+            int r = sel - C_FIRST;
+            std::string name = g_buttonNames[r].empty() ? RETRO_NAMES[r] : g_buttonNames[r];
+            if (a) { captureButton(r, name); dirty = true; }
+            if (down & HidNpadButton_X) { RM.turbo ^= (uint16_t)(1u << r); dirty = true; }
+            if (down & HidNpadButton_Y) { RM.src[r] = 0xff; dirty = true; }
+        }
+        if (sel < scroll) scroll = sel;
+        if (sel >= scroll + rows) scroll = sel - rows + 1;
+
+        drawGame();
+        fill(0, 0, W, H, {8, 4, 20, 110});
+        const int px = 150, pw = 980, ph = 150 + rows * rowH + 10, py = (H - ph) / 2 - 20;
+        drawPanel(px, py, pw, ph);
+        text(P.bigFont, "Controls", px + 44, py + 28, C_TEXT);
+        text(P.font, RM.game ? "This game's own button layout" : std::string("Button layout for every ") +
+                     (P.sys.library_name ? P.sys.library_name : COMET_CORE) + " game", px + 46, py + 82, C_DIM);
+        for (int row = 0; row < rows && scroll + row < n; row++) {
+            int i = scroll + row, y = py + 132 + row * rowH;
+            if (i == sel) fill(px + 30, y - 6, pw - 60, rowH - 6, C_HILITE);
+            std::string label, val;
+            if (i == C_SWAP) { label = "Swap A and B"; val = G.swapAB ? "On" : "Off"; }
+            else if (i == C_SCOPE) { label = "Layout is for"; val = RM.game ? "This game only" : "All games of this system"; }
+            else if (i == C_PLAYERS) { label = "Player order"; val = "Choose"; }
+            else if (i == C_PHONE) {
+                label = "Phone as a controller";
+                int ph = phonepad::phones();
+                val = ph ? std::to_string(ph) + " connected" : "Show the code";
+            }
+            else if (i == C_RESET) { label = "Default buttons"; val = ""; }
+            else {
+                int r = i - C_FIRST;
+                label = g_buttonNames[r].empty() ? RETRO_NAMES[r] : g_buttonNames[r];
+                val = physName(RM.src[r] == 0xff ? -1 : RM.src[r]) + ((RM.turbo & (1u << r)) ? "  (turbo)" : "");
+            }
+            textClipped(P.font, label, px + 48, y + 2, pw / 2 - 40, C_TEXT);
+            textRight(P.font, val, px + pw - 50, y + 2, i >= C_FIRST ? C_TEXT : C_DIM);
+        }
+        text(P.font, sel >= C_FIRST ? "A  Change       X  Turbo       Y  None       B  Back" : "A  Select       B  Back",
+             W / 2, py + ph + 18, C_TEXT, true);
+        drawToast();
+        SDL_RenderPresent(P.ren);
+    }
+    if (dirty) remapSave();
+    remapLoad();
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
+}
+
 static MenuResult pauseMenu() {
     if (P.audio) SDL_PauseAudioDevice(P.audio, 1);
     static int slot = 0;
@@ -1164,7 +1560,6 @@ static MenuResult pauseMenu() {
                 case M_HOTKEYS: G.hotkeys = !G.hotkeys; changed = true; break;
                 case M_SCREEN: G.screen = (G.screen + SCREEN_COUNT + dir) % SCREEN_COUNT; changed = true; break;
                 case M_SIZE: G.size = (G.size + SIZE_COUNT + dir) % SIZE_COUNT; changed = true; break;
-                case M_CONTROLS: G.swapAB = !G.swapAB; changed = true; break;
                 default: break;
             }
         }
@@ -1183,6 +1578,7 @@ static MenuResult pauseMenu() {
                     open = false;
                     break;
                 case M_CHEATS: cheatMenu(); break;
+                case M_CONTROLS: controlsMenu(); break;
                 case M_ACHIEVEMENTS:
                     if (ra::active()) achievementsMenu();
                     else toast("Sign in to RetroAchievements in Lumrift's Settings");
@@ -1218,7 +1614,7 @@ static MenuResult pauseMenu() {
         vals[M_SCREEN] = SCREEN_NAMES[G.screen];
         vals[M_SIZE] = SIZE_NAMES[G.size];
         vals[M_CHEATS] = CHEATS.empty() ? "None" : on ? std::to_string(on) + " on" : std::to_string(CHEATS.size());
-        vals[M_CONTROLS] = G.swapAB ? "A and B swapped" : "Default";
+        vals[M_CONTROLS] = RM.game ? "This game's layout" : RM.custom ? "Custom" : G.swapAB ? "A and B swapped" : "Default";
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
         const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", TXT_REWIND,
                                        "Screen", "Size", "Cheats & GameShark", "Achievements", "Controls", "Reset game", "Quit to Lumrift"};
@@ -1350,9 +1746,11 @@ static std::string loadGame(const std::string& path) {
 
 int main(int argc, char** argv) {
     std::string game, ret = DEFAULT_RETURN, corePath;
+    bool resume = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--return" && i + 1 < argc) ret = argv[++i];
+        else if (a == "--resume") resume = true;  // Lumrift's Continue: start from the resume point
         else if ((a == "-L" || a == "--core") && i + 1 < argc) corePath = argv[++i];  // PC: the core file
         else if (game.empty()) game = a;
     }
@@ -1486,8 +1884,15 @@ int main(int argc, char** argv) {
         if (P.audio) SDL_PauseAudioDevice(P.audio, 0);
         loadSram();
         loadGameSettings();
+        remapLoad();
         loadCheats();
         toast(TXT_MENU_HINT);
+        if (resume && exists(statePath(-1))) {
+            // The resume point, made on this device or on another one (Cloud saves bring it over).
+            bool ok = loadState(-1);
+            logLine("resume point: %s", ok ? "loaded" : "couldn't be loaded");
+            toast(ok ? "Continued where you left off" : "Couldn't continue from the resume point: started the game fresh");
+        }
         ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
         logLine("achievements: %s", ra::signedIn() ? "signing in" : "off (not signed in)");
 
@@ -1512,11 +1917,15 @@ int main(int argc, char** argv) {
                         break;
                     }
             }
+            if (phonepad::running())
+                for (int i = 1; i < 4; i++) P.held[i] |= phonepad::held(i);  // phones are players 2-4
             uint64_t combo = HidNpadButton_Plus | HidNpadButton_Minus;
             if ((P.held[0] & combo) == combo) {
+                rumbleApply(true);
                 if (pauseMenu() == MENU_QUIT) break;
                 continue;
             }
+            g_frame++;
             bool rewinding = G.hotkeys && (P.held[0] & HidNpadButton_ZL);
             bool fast = G.hotkeys && (P.held[0] & HidNpadButton_ZR) && !rewinding;
             if (rewinding) {
@@ -1539,6 +1948,7 @@ int main(int argc, char** argv) {
                     P.audioBuf.clear();
                 }
             }
+            rumbleApply();
             drawGame();
             drawToast();
             drawBanner();
@@ -1560,9 +1970,11 @@ int main(int argc, char** argv) {
             }
         }
         logLine("quitting");
+        rumbleApply(true);
+        phonepad::stop();
         saveSram();
         logLine("saving the resume state");
-        saveState(-1);  // so a launcher can offer "continue where you left off"
+        if (saveState(-1)) writeResumeInfo();  // so Lumrift can offer "continue where you left off", on any device
         ra::shutdown();
         // Sound off first: if a core fails while closing, SDL's sound thread isn't left running.
         if (P.audio) {
