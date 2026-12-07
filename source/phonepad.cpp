@@ -11,6 +11,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 #include <vector>
 
 #ifdef COMET_PC
@@ -41,6 +44,10 @@ namespace {
 const int PORT = 7878;
 std::atomic<bool> g_run{false};
 std::thread g_th;
+#if !defined(_WIN32)
+pthread_t g_srv;
+bool g_srvOn = false;
+#endif
 int g_listen = -1;
 std::string g_code;
 std::mutex g_mu;
@@ -163,6 +170,47 @@ uint64_t pageBits(unsigned m) {  // the page's bits -> HidNpadButton_*
     return out;
 }
 
+// Starting a thread on the Switch can fail (it has a small allowance of them); with C++
+// exceptions off, a failed std::thread ends the program, and that took the whole Switch down when
+// a phone opened the pictures page (one thread per picture). So: threads only where they're needed
+// (the server, and one per connected phone), started with pthread so a refusal is just an error.
+#if !defined(_WIN32)
+static bool spawn(void (*fn)(int), int arg, size_t stack = 128 * 1024) {
+    struct Job { void (*fn)(int); int arg; };
+    Job* j = new Job{fn, arg};
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, stack);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_t t;
+    int rc = pthread_create(&t, &at, [](void* p) -> void* {
+        Job job = *(Job*)p;
+        delete (Job*)p;
+        job.fn(job.arg);
+        return nullptr;
+    }, j);
+    pthread_attr_destroy(&at);
+    if (rc != 0) { delete j; return false; }
+    return true;
+}
+#else
+static bool spawn(void (*fn)(int), int arg, size_t = 0) {
+    std::thread(fn, arg).detach();
+    return true;
+}
+#endif
+
+// A short wait for slow clients (0 = none), so one stuck phone can't hold up the server.
+static void recvTimeout(int fd, int ms) {
+#ifdef _WIN32
+    DWORD t = (DWORD)ms;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&t, sizeof t);
+#else
+    struct timeval tv{ms / 1000, (ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
+#endif
+}
+
 void websocket(int fd) {
     int player = -1;
     {
@@ -242,7 +290,8 @@ void handle(int fd) {
         std::string accept = base64(sha1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
         sendAll(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
                         accept + "\r\n\r\n");
-        std::thread(websocket, fd).detach();
+        recvTimeout(fd, 0);  // phones stay connected
+        if (!spawn(websocket, fd)) CLOSESOCK(fd);  // no room for another phone
         return;
     }
     if (path == base + "/pics" || path.rfind(base + "/pic/", 0) == 0) {
@@ -293,7 +342,8 @@ void serve() {
         if (fd < 0) continue;
         int yes = 1;
         setsockopt(fd, IPPROTO_TCP, 1 /* TCP_NODELAY */, (const char*)&yes, sizeof yes);
-        std::thread(handle, fd).detach();
+        recvTimeout(fd, 3000);
+        handle(fd);  // pages and pictures are answered one at a time, right here
     }
 }
 
@@ -358,14 +408,34 @@ bool start(std::string& url, std::string& err) {
     for (int i = 0; i < 6; i++) g_code += A[rand() % 31];
     url = started = "http://" + ip + ":" + std::to_string(PORT) + "/" + g_code;
     g_run = true;
+#if !defined(_WIN32)
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 256 * 1024);
+    int rc = pthread_create(&g_srv, &at, [](void*) -> void* { serve(); return nullptr; }, nullptr);
+    pthread_attr_destroy(&at);
+    if (rc != 0) {
+        g_run = false;
+        CLOSESOCK(g_listen);
+        g_listen = -1;
+        err = "The Switch couldn't start the phone link";
+        return false;
+    }
+    g_srvOn = true;
+#else
     g_th = std::thread(serve);
+#endif
     return true;
 }
 
 void stop() {
     if (!g_run) return;
     g_run = false;
+#if !defined(_WIN32)
+    if (g_srvOn) { pthread_join(g_srv, nullptr); g_srvOn = false; }
+#else
     if (g_th.joinable()) g_th.join();
+#endif
     if (g_listen >= 0) CLOSESOCK(g_listen);
     g_listen = -1;
 }
