@@ -300,6 +300,9 @@ static struct {
     int frameW = 0, frameH = 0;
     bool fresh = false;
     SDL_Texture* out = nullptr;
+    // Switch: the frame is read at the start of the next one (see hwFrameDone).
+    bool readPending = false;
+    unsigned readW = 0, readH = 0;
 } HW;
 
 // Reading each frame back used to make the CPU wait for the GPU to finish it (glReadPixels into
@@ -340,6 +343,13 @@ static struct {
 
 static void pboSetup(int w, int h, const char* version) {
     PBO.on = false;
+#if !defined(COMET_PC) || defined(COMET_TEST_SWITCH_READ)
+    // Not on the Switch: with its graphics driver the background copy left the picture frozen
+    // while the game (and its sound) went on (Lumrift 0.20.2, N64). The Switch reads each frame
+    // the old way; PCs, where it was tested, keep the background copy.
+    (void)w; (void)h; (void)version;
+    return;
+#endif
     if (getenv("COMET_SYNC_READBACK") || (version && strncmp(version, "OpenGL ES 2", 11) == 0)) return;
     *(void**)&PBO.gen = SDL_GL_GetProcAddress("glGenBuffers");
     *(void**)&PBO.bind = SDL_GL_GetProcAddress("glBindBuffer");
@@ -450,7 +460,11 @@ static bool hwStart(std::string& err) {
             cb.version_major, cb.version_minor, HW.w, HW.h, (unsigned)status, (const char*)glGetString(GL_VERSION));
     HW.px.resize((size_t)HW.w * HW.h * 4);
     pboSetup(HW.w, HW.h, (const char*)glGetString(GL_VERSION));
+#if !defined(COMET_PC) || defined(COMET_TEST_SWITCH_READ)
+    logLine("frame readback: just before the next frame");
+#else
     logLine("frame readback: %s", PBO.on ? "in the background (pixel buffers)" : "waits for each frame");
+#endif
     // GPU cores keep a cache of compiled shaders (N64's GLideN64: <BIOS folder>/Mupen64plus/*.shaders).
     // A damaged one crashes the core while it sets up its graphics, for every game. A marker file
     // shows when the last start died right there: then the cache is cleared and rebuilt.
@@ -484,6 +498,15 @@ static void hwFrameDone(unsigned w, unsigned h) {
     w = std::min<unsigned>(w, HW.w);
     h = std::min<unsigned>(h, HW.h);
     if (!w || !h) return;
+#if !defined(COMET_PC) || defined(COMET_TEST_SWITCH_READ)
+    // Switch: read this frame just before the next one runs, not now. In between Comet draws its
+    // screen and waits for the display, which gives the GPU time to finish the frame, so the
+    // read hardly waits (it used to hold the CPU until the GPU was done, every frame).
+    HW.readW = w;
+    HW.readH = h;
+    HW.readPending = true;
+    return;
+#endif
     glBindFramebuffer(GL_FRAMEBUFFER, HW.fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     if (PBO.on) {
@@ -552,11 +575,24 @@ static void hwPresent() {
     lastH = HW.frameH;
 }
 
+// The frame the core finished last time (Switch), read before the core draws over it.
+static void hwReadPending() {
+    if (!HW.readPending) return;
+    HW.readPending = false;
+    glBindFramebuffer(GL_FRAMEBUFFER, HW.fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, HW.readW, HW.readH, GL_RGBA, GL_UNSIGNED_BYTE, HW.px.data());
+    HW.frameW = HW.readW;
+    HW.frameH = HW.readH;
+    HW.fresh = true;
+}
+
 // One emulated frame, whichever way the core draws.
 static void runCore() {
     static int runs = 0;
     if (runs < 2) logLine(runs == 0 ? "running the first frame" : "second frame");  // traces a crash at the start
     coreContext();
+    hwReadPending();
     retro_run();
     menuContext();
     hwPresent();
