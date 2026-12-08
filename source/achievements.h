@@ -24,6 +24,7 @@ std::string summary();  // "12 of 40 unlocked"
 
 // Pop-ups for the player, oldest first. big = an unlock.
 bool popMessage(std::string& title, std::string& detail, bool& big);
+bool hasMessage();  // something waiting to be shown (without taking it)
 
 struct Entry { std::string title, description; unsigned points; bool unlocked; };
 std::vector<Entry> list();

@@ -270,6 +270,11 @@ std::string summary() {
     return std::to_string(s.num_unlocked_achievements) + " of " + std::to_string(s.num_core_achievements);
 }
 
+bool hasMessage() {
+    std::lock_guard<std::mutex> l(msgMu);
+    return !messages.empty();
+}
+
 bool popMessage(std::string& title, std::string& detail, bool& big) {
     std::lock_guard<std::mutex> l(msgMu);
     if (messages.empty()) return false;

@@ -251,6 +251,8 @@ static bool hotkeysByDefault() { return strcmp(COMET_CORE, "pcsx_rearmed") != 0 
 static struct {
     int screen = SCREEN_ORIGINAL, size = SIZE_FIT;
     bool hotkeys = true, swapAB = false;
+    bool fast3d = true;   // 3D games go straight to the screen (see hwPresentDirect)
+    bool fps = false;     // frame rate in the corner
 } G;
 
 static std::string gameIniPath();
@@ -265,6 +267,8 @@ static void loadGameSettings() {
         else if (!strcmp(k, "size")) G.size = std::clamp(atoi(v), 0, SIZE_COUNT - 1);
         else if (!strcmp(k, "hotkeys")) G.hotkeys = atoi(v) != 0;
         else if (!strcmp(k, "swap_ab")) G.swapAB = atoi(v) != 0;
+        else if (!strcmp(k, "fast3d")) G.fast3d = atoi(v) != 0;
+        else if (!strcmp(k, "fps")) G.fps = atoi(v) != 0;
     }
     fclose(f);
 }
@@ -303,7 +307,18 @@ static struct {
     // Switch: the frame is read at the start of the next one (see hwFrameDone).
     bool readPending = false;
     unsigned readW = 0, readH = 0;
+    // Straight to the screen (see hwPresentDirect): the last frame's size, and whether the
+    // picture the menus draw (out) is older than it.
+    bool directOk = false;
+    unsigned directW = 0, directH = 0;
+    bool outStale = false;
 } HW;
+
+// This frame goes straight to the screen (decided before each frame runs).
+static bool g_direct = false;
+#ifdef COMET_PC
+static bool g_pace = false;  // Comet times frames itself (see setupPacing)
+#endif
 
 // Reading each frame back used to make the CPU wait for the GPU to finish it (glReadPixels into
 // memory), 60 times a second: the two never worked at the same time, and N64 games stuttered.
@@ -373,6 +388,71 @@ static void pboSetup(int w, int h, const char* version) {
 
 // Copies a finished readback into the frame Comet shows. Its pixel buffer must be bound.
 static bool pboCollect(int j);
+
+// --- 3D games straight to the screen ------------------------------------------------------------
+// Every 3D frame used to travel from the GPU to the CPU and back (read, then uploaded to SDL's
+// texture) and the CPU waited for it: N64 games ran well under 30 fps on the Switch. Now, while
+// a 3D game plays with nothing drawn over it, the frame is copied on the GPU from the core's
+// framebuffer to the screen (glBlitFramebuffer) and shown. Menus, messages and achievement
+// banners still go through SDL: for those frames it's read back as before. "3D output:
+// Compatible" in the pause menu turns this off for a game.
+#ifndef GL_READ_FRAMEBUFFER
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#endif
+#ifndef GL_DRAW_FRAMEBUFFER
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+#endif
+#ifndef GL_READ_FRAMEBUFFER_BINDING
+#define GL_READ_FRAMEBUFFER_BINDING 0x8CAA
+#endif
+#ifndef GL_DRAW_FRAMEBUFFER_BINDING
+#define GL_DRAW_FRAMEBUFFER_BINDING 0x8CA6
+#endif
+#ifndef GL_COLOR_BUFFER_BIT
+#define GL_COLOR_BUFFER_BIT 0x4000
+#endif
+#ifndef GL_SCISSOR_TEST
+#define GL_SCISSOR_TEST 0x0C11
+#endif
+#ifndef GL_SCISSOR_BOX
+#define GL_SCISSOR_BOX 0x0C10
+#endif
+#ifndef GL_COLOR_CLEAR_VALUE
+#define GL_COLOR_CLEAR_VALUE 0x0C22
+#endif
+#ifndef GL_NEAREST
+#define GL_NEAREST 0x2600
+#endif
+static struct {
+    void(LR_GLAPI* blit)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum) = nullptr;
+    void(LR_GLAPI* bindFb)(GLenum, GLuint) = nullptr;
+    void(LR_GLAPI* clear)(GLbitfield) = nullptr;
+    void(LR_GLAPI* clearColor)(float, float, float, float) = nullptr;
+    void(LR_GLAPI* enable)(GLenum) = nullptr;
+    void(LR_GLAPI* disable)(GLenum) = nullptr;
+    unsigned char(LR_GLAPI* isEnabled)(GLenum) = nullptr;
+    void(LR_GLAPI* getInt)(GLenum, GLint*) = nullptr;
+    void(LR_GLAPI* getFloat)(GLenum, float*) = nullptr;
+    void(LR_GLAPI* scissor)(GLint, GLint, GLsizei, GLsizei) = nullptr;
+    void(LR_GLAPI* colorMask)(unsigned char, unsigned char, unsigned char, unsigned char) = nullptr;
+} DG;
+
+static bool directSetup(const char* version) {
+    if (getenv("COMET_NO_DIRECT") || (version && strncmp(version, "OpenGL ES 2", 11) == 0)) return false;
+    *(void**)&DG.blit = SDL_GL_GetProcAddress("glBlitFramebuffer");
+    *(void**)&DG.bindFb = SDL_GL_GetProcAddress("glBindFramebuffer");
+    *(void**)&DG.clear = SDL_GL_GetProcAddress("glClear");
+    *(void**)&DG.clearColor = SDL_GL_GetProcAddress("glClearColor");
+    *(void**)&DG.enable = SDL_GL_GetProcAddress("glEnable");
+    *(void**)&DG.disable = SDL_GL_GetProcAddress("glDisable");
+    *(void**)&DG.isEnabled = SDL_GL_GetProcAddress("glIsEnabled");
+    *(void**)&DG.getInt = SDL_GL_GetProcAddress("glGetIntegerv");
+    *(void**)&DG.getFloat = SDL_GL_GetProcAddress("glGetFloatv");
+    *(void**)&DG.scissor = SDL_GL_GetProcAddress("glScissor");
+    *(void**)&DG.colorMask = SDL_GL_GetProcAddress("glColorMask");
+    return DG.blit && DG.bindFb && DG.clear && DG.clearColor && DG.enable && DG.disable && DG.isEnabled &&
+           DG.getInt && DG.getFloat && DG.scissor && DG.colorMask;
+}
 
 static bool hwRendering() { return HW.on; }
 static uintptr_t hwFramebuffer() { return HW.fbo; }
@@ -460,6 +540,8 @@ static bool hwStart(std::string& err) {
             cb.version_major, cb.version_minor, HW.w, HW.h, (unsigned)status, (const char*)glGetString(GL_VERSION));
     HW.px.resize((size_t)HW.w * HW.h * 4);
     pboSetup(HW.w, HW.h, (const char*)glGetString(GL_VERSION));
+    HW.directOk = directSetup((const char*)glGetString(GL_VERSION));
+    logLine("3D output: %s", HW.directOk ? "straight to the screen" : "through SDL");
 #if !defined(COMET_PC) || defined(COMET_TEST_SWITCH_READ)
     logLine("frame readback: just before the next frame");
 #else
@@ -494,10 +576,25 @@ static bool hwStart(std::string& err) {
 }
 
 // Called by the core (inside retro_run, its context current) when a GPU frame is done.
+static void hwReadNow(unsigned w, unsigned h);
+
 static void hwFrameDone(unsigned w, unsigned h) {
     w = std::min<unsigned>(w, HW.w);
     h = std::min<unsigned>(h, HW.h);
     if (!w || !h) return;
+    if (g_direct) {  // it stays on the GPU; hwPresentDirect copies it to the screen
+        HW.directW = w;
+        HW.directH = h;
+        HW.outStale = true;
+        HW.readPending = false;
+        return;
+    }
+    if (HW.outStale) {  // back to SDL after direct frames: this one is needed now, not next time
+        HW.outStale = false;
+        HW.readPending = false;
+        hwReadNow(w, h);
+        return;
+    }
 #if !defined(COMET_PC) || defined(COMET_TEST_SWITCH_READ)
     // Switch: read this frame just before the next one runs, not now. In between Comet draws its
     // screen and waits for the display, which gives the GPU time to finish the frame, so the
@@ -575,6 +672,21 @@ static void hwPresent() {
     lastH = HW.frameH;
 }
 
+// Reads the core's framebuffer straight away (the CPU waits for the GPU): for the menus, a
+// resume point's picture, and the first frame after direct ones.
+static void hwReadNow(unsigned w, unsigned h) {
+    GLint packBuf = 0;
+    if (PBO.getInt) PBO.getInt(GL_PIXEL_PACK_BUFFER_BINDING, &packBuf);
+    if (packBuf) PBO.bind(GL_PIXEL_PACK_BUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, HW.fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, HW.px.data());
+    if (packBuf) PBO.bind(GL_PIXEL_PACK_BUFFER, (GLuint)packBuf);
+    HW.frameW = w;
+    HW.frameH = h;
+    HW.fresh = true;
+}
+
 // The frame the core finished last time (Switch), read before the core draws over it.
 static void hwReadPending() {
     if (!HW.readPending) return;
@@ -594,8 +706,10 @@ static void runCore() {
     coreContext();
     hwReadPending();
     retro_run();
-    menuContext();
-    hwPresent();
+    if (!g_direct) {
+        menuContext();
+        hwPresent();
+    }
     if (runs < 2 && ++runs == 1) logLine("first frame done");
 }
 
@@ -1046,9 +1160,9 @@ static std::string remapGamePath() { return std::string(ROOT) + "/games/" + COME
 
 static void saveGameSettings() {
     mkdirs(std::string(ROOT) + "/games/" + COMET_CORE);
-    char buf[160];
-    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\n", G.screen, G.size,
-                     G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0);
+    char buf[200];
+    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\nfast3d = %d\nfps = %d\n", G.screen,
+                     G.size, G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0, G.fast3d ? 1 : 0, G.fps ? 1 : 0);
     writeFile(gameIniPath(), buf, n);
 }
 
@@ -1312,11 +1426,8 @@ static void fill(int x, int y, int w, int h, SDL_Color c) {
     SDL_RenderFillRect(P.ren, &r);
 }
 
-static void drawGame() {
-    SDL_SetRenderDrawColor(P.ren, 0, 0, 0, 255);
-    SDL_RenderClear(P.ren);
-    SDL_Texture* shown = HW.on ? HW.out : P.tex;
-    if (!shown || !lastW) return;
+// Where the game goes on the 1280x720 screen, for the chosen Size.
+static SDL_Rect gameRect(int fw, int fh) {
     int dw, dh;
     if (G.size == SIZE_STRETCH) {
         dw = W;
@@ -1325,16 +1436,35 @@ static void drawGame() {
         dh = H;
         dw = (int)(H * P.aspect + 0.5f);
         if (dw > W) { dw = W; dh = (int)(W / P.aspect + 0.5f); }
-        if (G.size == SIZE_INTEGER) {  // whole multiples of the game's height: every pixel the same size
-            int k = std::max(1, H / lastH);
-            dh = lastH * k;
+        if (G.size == SIZE_INTEGER && fh > 0) {  // whole multiples of the game's height: every pixel the same size
+            int k = std::max(1, H / fh);
+            dh = fh * k;
             dw = (int)(dh * P.aspect + 0.5f);
         }
     }
+    (void)fw;
+    return SDL_Rect{(W - dw) / 2, (H - dh) / 2, dw, dh};
+}
+
+static void drawGame() {
+    if (HW.on && HW.outStale && HW.directW) {  // the menus need the newest frame in SDL's texture
+        HW.outStale = false;
+        HW.readPending = false;
+        coreContext();
+        hwReadNow(HW.directW, HW.directH);
+        menuContext();
+        hwPresent();
+    }
+    SDL_SetRenderDrawColor(P.ren, 0, 0, 0, 255);
+    SDL_RenderClear(P.ren);
+    SDL_Texture* shown = HW.on ? HW.out : P.tex;
+    if (!shown || !lastW) return;
+    SDL_Rect dst = gameRect(lastW, lastH);
+    int dw = dst.w, dh = dst.h;
     // 3D frames are smooth unless Pixel-sharp is asked for; 2D ones sharp unless Smooth is.
     bool smooth = HW.on ? G.screen != SCREEN_ORIGINAL || lastH * 2 > dh : G.screen == SCREEN_SMOOTH;
     SDL_SetTextureScaleMode(shown, smooth ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
-    SDL_Rect src{0, 0, lastW, lastH}, dst{(W - dw) / 2, (H - dh) / 2, dw, dh};
+    SDL_Rect src{0, 0, lastW, lastH};
     // OpenGL's rows start at the bottom
     SDL_RenderCopyEx(P.ren, shown, &src, &dst, 0, nullptr,
                      HW.on && HW.cb.bottom_left_origin ? SDL_FLIP_VERTICAL : SDL_FLIP_NONE);
@@ -1357,6 +1487,113 @@ static void drawToast() {
     fill(W / 2 - w / 2 - 20, H - 90, w + 40, h + 16, C_PANEL);
     fill(W / 2 - w / 2 - 20, H - 90, w + 40, 3, C_ACCENT);
     text(P.font, P.toast, W / 2, H - 82, {255, 255, 255, 255}, true);
+}
+
+// --- frame rate ------------------------------------------------------------------------------
+// Frames shown in the last second ("Frame rate" in the pause menu).
+static int g_fpsShown = 0;
+static void countFrame() {
+    static Uint32 start = 0;
+    static int n = 0;
+    Uint32 now = SDL_GetTicks();
+    if (!start) start = now;
+    n++;
+    if (now - start >= 1000) {
+        g_fpsShown = (int)(n * 1000.0 / (now - start) + 0.5);
+        n = 0;
+        start = now;
+    }
+}
+
+static void drawFps() {  // through SDL
+    if (!G.fps || !g_fpsShown) return;
+    char t[16];
+    snprintf(t, sizeof t, "%d fps", g_fpsShown);
+    int w = 0, h = 0;
+    TTF_SizeUTF8(P.font, t, &w, &h);
+    fill(14, 14, w + 24, h + 12, C_PANEL);
+    text(P.font, t, 26, 20, C_ACCENT);
+}
+
+// Digits drawn with nothing but cleared rectangles (3x5 cells each), for frames that go straight
+// to the screen. x, y: top left in window pixels; ph: the window's height (GL counts from the bottom).
+static void drawFpsGL(int x, int y, int cell, int ph) {
+    static const char* DIG[10] = {"111101101101111", "010110010010111", "111001111100111", "111001111001111",
+                                  "101101111001001", "111100111001111", "111100111101111", "111001001001001",
+                                  "111101111101111", "111101111001111"};
+    char t[8];
+    int n = snprintf(t, sizeof t, "%d", std::clamp(g_fpsShown, 0, 999));
+    auto box = [&](int bx, int by, int bw, int bh, float r, float g, float b) {
+        DG.scissor(bx, ph - by - bh, bw, bh);
+        DG.clearColor(r, g, b, 1);
+        DG.clear(GL_COLOR_BUFFER_BIT);
+    };
+    DG.enable(GL_SCISSOR_TEST);
+    box(x - cell * 2, y - cell * 2, (n * 4 - 1) * cell + cell * 4, cell * 9, 0.12f, 0.08f, 0.24f);
+    for (int i = 0; i < n; i++)
+        for (int r = 0; r < 5; r++)
+            for (int c = 0; c < 3; c++)
+                if (DIG[t[i] - '0'][r * 3 + c] == '1')
+                    box(x + (i * 4 + c) * cell, y + r * cell, cell, cell, 0.8f, 0.47f, 1.f);
+}
+
+// A 3D frame straight to the screen: copied on the GPU from the core's framebuffer, then shown.
+static void hwPresentDirect() {
+    static bool interval = false;
+    if (!interval) {  // the core's context presents now: it waits for the display like SDL's does
+        interval = true;
+#ifdef COMET_PC
+        SDL_GL_SetSwapInterval(g_pace ? 0 : 1);
+#else
+        SDL_GL_SetSwapInterval(1);
+#endif
+    }
+    int pw = 0, ph = 0;
+    SDL_GL_GetDrawableSize(P.win, &pw, &ph);
+    if (pw <= 0 || ph <= 0) return;
+    const float k = std::min(pw / (float)W, ph / (float)H);  // 1280x720 layout, letterboxed
+    const int ox = (int)((pw - W * k) / 2), oy = (int)((ph - H * k) / 2);
+    GLint readFb = 0, drawFb = 0, box[4] = {}, mask[4] = {1, 1, 1, 1};
+    float cc[4] = {};
+    const bool scissorOn = DG.isEnabled(GL_SCISSOR_TEST);
+    DG.getInt(GL_READ_FRAMEBUFFER_BINDING, &readFb);
+    DG.getInt(GL_DRAW_FRAMEBUFFER_BINDING, &drawFb);
+    DG.getInt(GL_SCISSOR_BOX, box);
+    DG.getInt(0x0C23 /* GL_COLOR_WRITEMASK */, mask);
+    DG.getFloat(GL_COLOR_CLEAR_VALUE, cc);
+
+    DG.disable(GL_SCISSOR_TEST);
+    DG.colorMask(1, 1, 1, 1);
+    DG.bindFb(GL_DRAW_FRAMEBUFFER, 0);
+    DG.clearColor(0, 0, 0, 1);
+    DG.clear(GL_COLOR_BUFFER_BIT);
+    if (HW.directW && HW.directH) {
+        lastW = (int)HW.directW;
+        lastH = (int)HW.directH;
+        SDL_Rect d = gameRect(lastW, lastH);
+        const int x0 = ox + (int)(d.x * k), x1 = ox + (int)((d.x + d.w) * k);
+        const int top = oy + (int)(d.y * k), bottom = oy + (int)((d.y + d.h) * k);
+        const bool smooth = G.screen != SCREEN_ORIGINAL || lastH * 2 > d.h;
+        DG.bindFb(GL_READ_FRAMEBUFFER, HW.fbo);
+        // GL counts rows from the bottom; a core whose rows start at the top is flipped
+        if (HW.cb.bottom_left_origin)
+            DG.blit(0, 0, lastW, lastH, x0, ph - bottom, x1, ph - top, GL_COLOR_BUFFER_BIT, smooth ? GL_LINEAR : GL_NEAREST);
+        else
+            DG.blit(0, 0, lastW, lastH, x0, ph - top, x1, ph - bottom, GL_COLOR_BUFFER_BIT, smooth ? GL_LINEAR : GL_NEAREST);
+    }
+    if (G.fps && g_fpsShown) {
+        int cell = std::max(2, (int)(4 * k + 0.5f));
+        drawFpsGL(ox + (int)(26 * k), oy + (int)(22 * k), cell, ph);
+        DG.disable(GL_SCISSOR_TEST);
+    }
+
+    DG.bindFb(GL_READ_FRAMEBUFFER, (GLuint)readFb);
+    DG.bindFb(GL_DRAW_FRAMEBUFFER, (GLuint)drawFb);
+    DG.scissor(box[0], box[1], box[2], box[3]);
+    if (scissorOn) DG.enable(GL_SCISSOR_TEST);
+    DG.colorMask(mask[0] ? 1 : 0, mask[1] ? 1 : 0, mask[2] ? 1 : 0, mask[3] ? 1 : 0);
+    DG.clearColor(cc[0], cc[1], cc[2], cc[3]);
+    SDL_GL_SwapWindow(P.win);
 }
 
 // --- pause menu ------------------------------------------------------------------------------
@@ -1488,6 +1725,13 @@ static void drawBanner() {
     fill(x + 36, y + h / 2 - 6, 12, 12, C_PANEL);
     textClipped(P.font, BANNER.title, x + 76, y + 14, w - 100, C_TEXT);
     if (!BANNER.detail.empty()) textClipped(P.font, BANNER.detail, x + 76, y + 54, w - 100, C_DIM);
+}
+
+// Something SDL has to draw over the game this frame (a message or an achievement), or a look
+// only SDL gives (scanlines): that frame goes the old way.
+static bool overlayWanted() {
+    Uint32 now = SDL_GetTicks();
+    return (P.toast[0] && now <= P.toastUntil) || now <= BANNER.until || ra::hasMessage() || G.screen == SCREEN_SCANLINES;
 }
 
 static void achievementsMenu() {
@@ -1835,11 +2079,11 @@ static MenuResult pauseMenu() {
     int sel = 0;
     MenuResult result = MENU_RESUME;
     bool open = true;
-    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_RESET, M_QUIT, M_COUNT };
+    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_FAST3D, M_FPS, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_RESET, M_QUIT, M_COUNT };
     // The rows shown. Picture to phone is gone (it wasn't dependable); its row stays out.
     std::vector<int> items;
     for (int i = 0; i < M_COUNT; i++)
-        if (i != M_PICTURE) items.push_back(i);
+        if (i != M_PICTURE && !(i == M_FAST3D && !(HW.on && HW.directOk))) items.push_back(i);
     const int nItems = (int)items.size();
     // Wait for the menu combo to be released so it doesn't act straight away.
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
@@ -1860,6 +2104,8 @@ static MenuResult pauseMenu() {
                 case M_HOTKEYS: G.hotkeys = !G.hotkeys; changed = true; break;
                 case M_SCREEN: G.screen = (G.screen + SCREEN_COUNT + dir) % SCREEN_COUNT; changed = true; break;
                 case M_SIZE: G.size = (G.size + SIZE_COUNT + dir) % SIZE_COUNT; changed = true; break;
+                case M_FAST3D: G.fast3d = !G.fast3d; changed = true; break;
+                case M_FPS: G.fps = !G.fps; changed = true; break;
                 default: break;
             }
         }
@@ -1917,11 +2163,13 @@ static MenuResult pauseMenu() {
         vals[M_HOTKEYS] = G.hotkeys ? "On" : "Off";
         vals[M_SCREEN] = SCREEN_NAMES[G.screen];
         vals[M_SIZE] = SIZE_NAMES[G.size];
+        vals[M_FAST3D] = G.fast3d ? "Fast" : "Compatible";
+        vals[M_FPS] = G.fps ? "Shown" : "Hidden";
         vals[M_CHEATS] = CHEATS.empty() ? "None" : on ? std::to_string(on) + " on" : std::to_string(CHEATS.size());
         vals[M_CONTROLS] = RM.game ? "This game's layout" : RM.custom ? "Custom" : G.swapAB ? "A and B swapped" : "Default";
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
         const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", TXT_REWIND,
-                                       "Screen", "Size", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Reset game", "Quit to Lumrift"};
+                                       "Screen", "Size", "3D output", "Frame rate", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Reset game", "Quit to Lumrift"};
         for (int r = 0; r < nItems; r++) {
             int i = items[r], y = py + 114 + r * rowH;
             if (r == sel) fill(px + 30, y - 4, pw - 60, rowH - 3, C_HILITE);
@@ -1961,7 +2209,6 @@ static void errorScreen(const std::string& msg) {
 // The Switch's screen is always 60 Hz, so vsync paces games there. PC screens run at 60, 75, 144
 // Hz and more: when the screen's rate matches the game's, vsync paces it; otherwise Comet times
 // each frame itself (vsync off), so games never run too fast or too slow.
-static bool g_pace = false;
 static double g_frameTime = 1.0 / 60;
 
 static void setupPacing() {
@@ -2252,6 +2499,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             g_frame++;
+            g_direct = HW.on && HW.directOk && G.fast3d && !overlayWanted();
             bool rewinding = G.hotkeys && (P.held[0] & HidNpadButton_ZL);
             bool fast = G.hotkeys && (P.held[0] & HidNpadButton_ZR) && !rewinding;
             if (rewinding) {
@@ -2291,10 +2539,16 @@ int main(int argc, char** argv) {
             wasFocused = focused;
 #endif
             rumbleApply();
-            drawGame();
-            drawToast();
-            drawBanner();
-            SDL_RenderPresent(P.ren);
+            countFrame();
+            if (g_direct) {
+                hwPresentDirect();
+            } else {
+                drawGame();
+                drawToast();
+                drawBanner();
+                drawFps();
+                SDL_RenderPresent(P.ren);
+            }
 #ifdef COMET_PC
             paceFrame();
 #endif
