@@ -1800,14 +1800,10 @@ static MenuResult pauseMenu() {
     MenuResult result = MENU_RESUME;
     bool open = true;
     enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_RESET, M_QUIT, M_COUNT };
-    // The rows shown. Picture to phone is PC only: on the Switch it still wasn't dependable.
+    // The rows shown. Picture to phone is gone (it wasn't dependable); its row stays out.
     std::vector<int> items;
-    for (int i = 0; i < M_COUNT; i++) {
-#ifndef COMET_PC
-        if (i == M_PICTURE) continue;
-#endif
-        items.push_back(i);
-    }
+    for (int i = 0; i < M_COUNT; i++)
+        if (i != M_PICTURE) items.push_back(i);
     const int nItems = (int)items.size();
     // Wait for the menu combo to be released so it doesn't act straight away.
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
