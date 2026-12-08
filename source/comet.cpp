@@ -302,6 +302,68 @@ static struct {
     SDL_Texture* out = nullptr;
 } HW;
 
+// Reading each frame back used to make the CPU wait for the GPU to finish it (glReadPixels into
+// memory), 60 times a second: the two never worked at the same time, and N64 games stuttered.
+// Now the GPU copies the frame into one of two buffers by itself (pixel buffer objects), and
+// Comet picks it up a frame later, by which time it's long done. Falls back to the old way if
+// the driver lacks what it needs (or COMET_SYNC_READBACK is set, for comparing).
+#if defined(_WIN32) && !defined(_WIN64)
+#define LR_GLAPI __stdcall
+#else
+#define LR_GLAPI
+#endif
+#ifndef GL_PIXEL_PACK_BUFFER
+#define GL_PIXEL_PACK_BUFFER 0x88EB
+#endif
+#ifndef GL_PIXEL_PACK_BUFFER_BINDING
+#define GL_PIXEL_PACK_BUFFER_BINDING 0x88ED
+#endif
+#ifndef GL_STREAM_READ
+#define GL_STREAM_READ 0x88E1
+#endif
+#ifndef GL_MAP_READ_BIT
+#define GL_MAP_READ_BIT 0x0001
+#endif
+static struct {
+    void(LR_GLAPI* gen)(GLsizei, GLuint*) = nullptr;
+    void(LR_GLAPI* bind)(GLenum, GLuint) = nullptr;
+    void(LR_GLAPI* data)(GLenum, ptrdiff_t, const void*, GLenum) = nullptr;
+    void*(LR_GLAPI* map)(GLenum, ptrdiff_t, ptrdiff_t, GLbitfield) = nullptr;
+    unsigned char(LR_GLAPI* unmap)(GLenum) = nullptr;
+    void(LR_GLAPI* getInt)(GLenum, GLint*) = nullptr;
+    GLuint buf[2] = {0, 0};
+    int w[2] = {0, 0}, h[2] = {0, 0};
+    bool pending[2] = {false, false};
+    int next = 0;
+    bool on = false;
+} PBO;
+
+static void pboSetup(int w, int h, const char* version) {
+    PBO.on = false;
+    if (getenv("COMET_SYNC_READBACK") || (version && strncmp(version, "OpenGL ES 2", 11) == 0)) return;
+    *(void**)&PBO.gen = SDL_GL_GetProcAddress("glGenBuffers");
+    *(void**)&PBO.bind = SDL_GL_GetProcAddress("glBindBuffer");
+    *(void**)&PBO.data = SDL_GL_GetProcAddress("glBufferData");
+    *(void**)&PBO.map = SDL_GL_GetProcAddress("glMapBufferRange");
+    *(void**)&PBO.unmap = SDL_GL_GetProcAddress("glUnmapBuffer");
+    *(void**)&PBO.getInt = SDL_GL_GetProcAddress("glGetIntegerv");
+    if (!PBO.gen || !PBO.bind || !PBO.data || !PBO.map || !PBO.unmap || !PBO.getInt) return;
+    GLint prev = 0;
+    PBO.getInt(GL_PIXEL_PACK_BUFFER_BINDING, &prev);
+    PBO.gen(2, PBO.buf);
+    for (GLuint b : PBO.buf) {
+        PBO.bind(GL_PIXEL_PACK_BUFFER, b);
+        PBO.data(GL_PIXEL_PACK_BUFFER, (ptrdiff_t)w * h * 4, nullptr, GL_STREAM_READ);
+    }
+    PBO.bind(GL_PIXEL_PACK_BUFFER, (GLuint)prev);
+    PBO.pending[0] = PBO.pending[1] = false;
+    PBO.next = 0;
+    PBO.on = PBO.buf[0] && PBO.buf[1];
+}
+
+// Copies a finished readback into the frame Comet shows. Its pixel buffer must be bound.
+static bool pboCollect(int j);
+
 static bool hwRendering() { return HW.on; }
 static uintptr_t hwFramebuffer() { return HW.fbo; }
 static retro_proc_address_t hwProc(const char* sym) { return (retro_proc_address_t)SDL_GL_GetProcAddress(sym); }
@@ -387,6 +449,8 @@ static bool hwStart(std::string& err) {
     logLine("hardware rendering: context type %d v%u.%u, framebuffer %dx%d status 0x%x, GL %s", (int)cb.context_type,
             cb.version_major, cb.version_minor, HW.w, HW.h, (unsigned)status, (const char*)glGetString(GL_VERSION));
     HW.px.resize((size_t)HW.w * HW.h * 4);
+    pboSetup(HW.w, HW.h, (const char*)glGetString(GL_VERSION));
+    logLine("frame readback: %s", PBO.on ? "in the background (pixel buffers)" : "waits for each frame");
     // GPU cores keep a cache of compiled shaders (N64's GLideN64: <BIOS folder>/Mupen64plus/*.shaders).
     // A damaged one crashes the core while it sets up its graphics, for every game. A marker file
     // shows when the last start died right there: then the cache is cleared and rebuilt.
@@ -422,10 +486,60 @@ static void hwFrameDone(unsigned w, unsigned h) {
     if (!w || !h) return;
     glBindFramebuffer(GL_FRAMEBUFFER, HW.fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    if (PBO.on) {
+        GLint prev = 0;
+        PBO.getInt(GL_PIXEL_PACK_BUFFER_BINDING, &prev);  // the core may use pixel buffers too
+        int i = PBO.next;
+        PBO.bind(GL_PIXEL_PACK_BUFFER, PBO.buf[i]);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);  // queued: returns at once
+        PBO.w[i] = (int)w;
+        PBO.h[i] = (int)h;
+        PBO.pending[i] = true;
+        PBO.next = i ^ 1;
+        if (PBO.pending[PBO.next]) {  // the frame before: the GPU has had a whole frame to finish it
+            PBO.bind(GL_PIXEL_PACK_BUFFER, PBO.buf[PBO.next]);
+            pboCollect(PBO.next);
+        }
+        PBO.bind(GL_PIXEL_PACK_BUFFER, (GLuint)prev);
+        if (PBO.on) return;
+    }
+    GLint packBuf = 0;
+    if (PBO.getInt) PBO.getInt(GL_PIXEL_PACK_BUFFER_BINDING, &packBuf);
+    if (packBuf) PBO.bind(GL_PIXEL_PACK_BUFFER, 0);  // into memory, not a buffer the core has bound
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, HW.px.data());
+    if (packBuf) PBO.bind(GL_PIXEL_PACK_BUFFER, (GLuint)packBuf);
     HW.frameW = w;
     HW.frameH = h;
     HW.fresh = true;
+}
+
+static bool pboCollect(int j) {
+    PBO.pending[j] = false;
+    size_t n = (size_t)PBO.w[j] * PBO.h[j] * 4;
+    void* p = n <= HW.px.size() ? PBO.map(GL_PIXEL_PACK_BUFFER, 0, (ptrdiff_t)n, GL_MAP_READ_BIT) : nullptr;
+    if (!p) {
+        PBO.on = false;  // the driver can't: read frames the old way from now on
+        logLine("frame readback: pixel buffers failed, waiting for each frame instead");
+        return false;
+    }
+    memcpy(HW.px.data(), p, n);
+    PBO.unmap(GL_PIXEL_PACK_BUFFER);
+    HW.frameW = PBO.w[j];
+    HW.frameH = PBO.h[j];
+    HW.fresh = true;
+    return true;
+}
+
+// The core repeated its last frame (nothing new drawn): show the one still waiting, if any.
+static void hwDupe() {
+    if (!HW.on || !PBO.on) return;
+    int j = PBO.next ^ 1;  // the newest readback
+    if (!PBO.pending[j]) return;
+    GLint prev = 0;
+    PBO.getInt(GL_PIXEL_PACK_BUFFER_BINDING, &prev);
+    PBO.bind(GL_PIXEL_PACK_BUFFER, PBO.buf[j]);
+    pboCollect(j);
+    PBO.bind(GL_PIXEL_PACK_BUFFER, (GLuint)prev);
 }
 
 // With the menu's context current again: hand the frame to the texture that gets drawn.
@@ -454,7 +568,7 @@ static void videoCb(const void* data, unsigned w, unsigned h, size_t pitch) {
         if (HW.on) hwFrameDone(w, h);
         return;
     }
-    if (!data) return;  // duplicate frame: keep the last one
+    if (!data) { hwDupe(); return; }  // duplicate frame: keep the last one
     setTexture(w, h);
     int bpp = P.fmt == RETRO_PIXEL_FORMAT_XRGB8888 ? 4 : 2;
     void* px;
@@ -1522,7 +1636,7 @@ static std::string encodePng(const uint8_t* argb, int w, int h, int pitch) {
     return out;
 }
 
-static bool takePicture() {
+[[maybe_unused]] static bool takePicture() {
     int w = 0, h = 0;
     SDL_GetRendererOutputSize(P.ren, &w, &h);
     if (w <= 0 || h <= 0) return false;
@@ -1686,20 +1800,30 @@ static MenuResult pauseMenu() {
     MenuResult result = MENU_RESUME;
     bool open = true;
     enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_RESET, M_QUIT, M_COUNT };
+    // The rows shown. Picture to phone is PC only: on the Switch it still wasn't dependable.
+    std::vector<int> items;
+    for (int i = 0; i < M_COUNT; i++) {
+#ifndef COMET_PC
+        if (i == M_PICTURE) continue;
+#endif
+        items.push_back(i);
+    }
+    const int nItems = (int)items.size();
     // Wait for the menu combo to be released so it doesn't act straight away.
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
     while (open && appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
         ra::idle();
-        if (down & HidNpadButton_AnyUp) sel = (sel + M_COUNT - 1) % M_COUNT;
-        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % M_COUNT;
+        if (down & HidNpadButton_AnyUp) sel = (sel + nItems - 1) % nItems;
+        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % nItems;
+        const int cur = items[sel];
         bool left = down & HidNpadButton_AnyLeft, right = down & HidNpadButton_AnyRight, a = down & HidNpadButton_A;
         int dir = right || a ? 1 : left ? -1 : 0;
         if (down & (HidNpadButton_B | HidNpadButton_Plus)) open = false;
         bool changed = false;
         if (dir) {
-            switch (sel) {
+            switch (cur) {
                 case M_SLOT: slot = (slot + 10 + dir) % 10; break;
                 case M_HOTKEYS: G.hotkeys = !G.hotkeys; changed = true; break;
                 case M_SCREEN: G.screen = (G.screen + SCREEN_COUNT + dir) % SCREEN_COUNT; changed = true; break;
@@ -1709,7 +1833,7 @@ static MenuResult pauseMenu() {
         }
         if (changed) saveGameSettings();
         if (a) {
-            switch (sel) {
+            switch (cur) {
                 case M_RESUME: open = false; break;
                 case M_SAVE:
                     toast(saveState(slot) ? "Saved to slot %d" : "Couldn't save to slot %d", slot);
@@ -1749,7 +1873,7 @@ static MenuResult pauseMenu() {
         drawGame();
         fill(0, 0, W, H, {8, 4, 20, 110});
         const int px = 150, pw = 980, rowH = 40;
-        int ph = 128 + M_COUNT * rowH + 10;
+        int ph = 128 + nItems * rowH + 10;
         int py = std::max(4, (H - ph) / 2 - 16);
         drawPanel(px, py, pw, ph);
         textClipped(P.bigFont, P.gameBase, px + 44, py + 22, pw - 88, C_TEXT);
@@ -1766,9 +1890,9 @@ static MenuResult pauseMenu() {
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
         const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", TXT_REWIND,
                                        "Screen", "Size", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Reset game", "Quit to Lumrift"};
-        for (int i = 0; i < M_COUNT; i++) {
-            int y = py + 114 + i * rowH;
-            if (i == sel) fill(px + 30, y - 4, pw - 60, rowH - 3, C_HILITE);
+        for (int r = 0; r < nItems; r++) {
+            int i = items[r], y = py + 114 + r * rowH;
+            if (r == sel) fill(px + 30, y - 4, pw - 60, rowH - 3, C_HILITE);
             text(P.font, labels[i], px + 48, y, C_TEXT);
             if (!vals[i].empty()) textRight(P.font, vals[i], px + pw - 50, y, C_TEXT);
         }

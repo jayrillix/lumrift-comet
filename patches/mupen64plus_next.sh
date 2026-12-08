@@ -23,6 +23,45 @@ print("renamed %d GL variables" % len(names))
 PY
 fi
 
+# Save states (Comet's resume point on quit, and Save state): the core built a 16 MB copy of the
+# state in a buffer of its own, then copied it into Comet's. Late in a session the Switch may not
+# have 16 MB in one piece left; the core then freed a pointer it never set (savestates.c, libretro
+# build) and crashed Lumrift on quit. Writing straight into Comet's buffer needs no extra memory,
+# saves a 16 MB copy, and the bad free is fixed too.
+f=mupen64plus-core/src/main/savestates.c
+if [ -f "$f" ] && ! grep -q "Lumrift Comet: straight into" "$f"; then
+python3 - "$f" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+def rep(a, b):
+    global s
+    if a not in s:
+        sys.exit("savestates.c changed upstream: " + a[:60])
+    s = s.replace(a, b, 1)
+rep("""#else
+    save->mempointer = data;
+#endif""", """#else
+    save->mempointer = data;
+    save->filepath = NULL;  /* Lumrift Comet: never set in this build, yet freed on failure */
+#endif""")
+rep("""    save->data = curr = malloc(save->size);""", """#ifdef __LIBRETRO__
+    save->data = curr = (char*)data;  /* Lumrift Comet: straight into the frontend's buffer */
+#else
+    save->data = curr = malloc(save->size);
+#endif""")
+rep("""#else
+    memcpy(save->mempointer, save->data, save->size);
+#endif
+    free(save->data);""", """#endif
+#ifndef __LIBRETRO__
+    free(save->data);
+#endif""")
+open(p, "w").write(s)
+PY
+echo "patched $f"
+fi
+
 f=switch/mman.h
 grep -q virtmemReserve "$f" || exit 0
 python3 - "$f" <<'PY'
