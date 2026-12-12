@@ -1077,8 +1077,13 @@ static bool envCb(unsigned cmd, void* data) {
                 for (unsigned t = 0; t < info[port].num_types; t++) {
                     const retro_controller_description& d = info[port].types[t];
                     std::string n = d.desc ? d.desc : "";
-                    if ((d.id & RETRO_DEVICE_MASK) == RETRO_DEVICE_ANALOG ||
-                        n.find("DualShock") != std::string::npos || n.find("Analog") != std::string::npos) {
+                    // Only the pads made for this, by name (any case: PCSX ReARMed says "dualshock"):
+                    // the PlayStation's DualShock, and Doom's and Quake's twin-stick "Gamepad Modern".
+                    // Anything else of the "analog" type can be a paddle, sports pad, steering wheel or
+                    // analog joystick that games ignore (Genesis listed a paddle first, so its games
+                    // didn't respond); those systems keep the standard pad.
+                    for (char& c : n) c = (char)tolower((unsigned char)c);
+                    if (n.find("dualshock") != std::string::npos || n.find("gamepad modern") != std::string::npos) {
                         P.padDevice[port] = d.id;
                         break;
                     }
