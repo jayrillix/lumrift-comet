@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds one libretro core for the Switch (libnx) as a static library, then Comet with it.
-#   ./build-core.sh <name> <github repo> [subdir with the libretro makefile] [extra make args]
+#   ./build-core.sh <name> <github repo> <commit> [subdir with the libretro makefile] [extra make args]
 # SPDX-License-Identifier: MIT
 set -euo pipefail
-name="$1"; repo="$2"; sub="${3:-.}"; extra="${4:-}"
+name="$1"; repo="$2"; sha="$3"; sub="${4:-.}"; extra="${5:-}"
 root=$(pwd)
 
 fail() {
@@ -38,15 +38,8 @@ if [ ! -d rc ]; then
     echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt
 fi
 
-rm -rf core-src
-git clone --depth 1 --recurse-submodules --shallow-submodules "https://github.com/$repo" core-src > /tmp/clone.log 2>&1 \
-    || fail "clone failed" /tmp/clone.log
-( cd core-src && git log -1 --format="$repo %H" ) > "comet-$name.source.txt"
-
-# A few cores need small fixes for today's libnx; patches/<name>.sh makes them in the core's source.
-if [ -f "patches/$name.sh" ]; then
-    ( cd core-src && bash "$root/patches/$name.sh" ) || fail "patching $name failed" /dev/null
-fi
+# The core at the exact commit cores.list gives it, with Comet's patches (same as the PC build).
+bash fetch-core.sh "$name" "$repo" "$sha"
 cd "core-src/$sub"
 if [ -n "${CORE_CMAKE:-}" ]; then
     # CMake cores (Flycast): devkitPro's Switch toolchain plus the core's own options
@@ -67,7 +60,7 @@ cd "$root"
 # Link. Some cores need more libretro-common helpers than the default set (zip reading, MD5,
 # networking...): find the files that define what's missing, add them, and try again.
 for attempt in 1 2 3 4 5; do
-    if make CORE="$name" CORE_LIB="$root/core-$name.a" -j"$(nproc)" > /tmp/comet.log 2>&1; then
+    if make CORE="$name" CORE_LIB="$root/core-$name.a" CORE_SOURCE="$repo@$sha" -j"$(nproc)" > /tmp/comet.log 2>&1; then
         ls -la "comet-$name.nro"
         exit 0
     fi

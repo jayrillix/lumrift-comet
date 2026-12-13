@@ -10,6 +10,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 
 CORE      ?= core
 CORE_LIB  ?= $(TOPDIR)/core.a
+CORE_SOURCE ?= unknown
 TITLE     ?= Lumrift Comet ($(CORE))
 VERSION   ?= 0.1.0
 TARGET    := comet-$(CORE)
@@ -23,7 +24,7 @@ ICON        := icon.jpg
 
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 CFLAGS   := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) $(INCLUDE) -D__SWITCH__ \
-            -DCOMET_CORE=\"$(CORE)\" -DCOMET_VERSION=\"$(VERSION)\" \
+            -DCOMET_CORE=\"$(CORE)\" -DCOMET_CORE_SOURCE=\"$(CORE_SOURCE)\" -DCOMET_VERSION=\"$(VERSION)\" \
             -DRC_CLIENT_SUPPORTS_HASH -DRC_DISABLE_LUA \
             `$(PREFIX)pkg-config --cflags sdl2 SDL2_ttf libcurl`
 CXXFLAGS := $(CFLAGS) -std=gnu++17 -fno-rtti -fno-exceptions

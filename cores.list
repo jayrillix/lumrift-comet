@@ -1,0 +1,34 @@
+# Every emulator core Comet is built with, at one exact commit, for the Switch and for PC alike.
+# Riftplay needs both players on the same version of an emulator, so a core changes only when its
+# commit here changes. tools/update-core.sh <name> moves one to the newest commit.
+# name | GitHub repo | commit | folder with the libretro makefile | make args | cmake args  (# comment)
+fceumm | libretro/libretro-fceumm | fb919fb6fa881aaa6279b765d480220579e5c606 | .  # NES
+genesis_plus_gx | libretro/Genesis-Plus-GX | 51348f65738b0c75f4b8b4488fbc67645e3769af | .  # Master System, Genesis, Game Gear, Sega CD
+picodrive | libretro/picodrive | 1890c2932234c9d30f4cd3851d02228baae8f09e | .  # 32X
+pcsx_rearmed | libretro/pcsx_rearmed | 739260736b4d6ab22921ffd2391762476199c434 | .  # PlayStation
+mednafen_pce_fast | libretro/beetle-pce-fast-libretro | 2e08e70fdb558ad865b738d48ffab5b03c4716e7 | .  # PC Engine / TurboGrafx
+mednafen_ngp | libretro/beetle-ngp-libretro | a50d5ac288a81f2104ddf43195a4efdd15c72227 | .  # Neo Geo Pocket
+mednafen_wswan | libretro/beetle-wswan-libretro | 4b01295838ea89e3f1355bbe4cb5cf98aa6108cd | .  # WonderSwan
+stella2014 | libretro/stella2014-libretro | 7d1361e407e63f29e52892655069e5fb4096e691 | .  # Atari 2600
+mupen64plus_next | libretro/mupen64plus-libretro-nx | 8623e490a8773fcb6c10f424cebbdb0ac44e88ea | .  # Nintendo 64 (GPU; experimental)
+ppsspp | hrydgard/ppsspp | 511c051b1e9a3aa47d14363ab27620fb96ccce80 | libretro  # PSP (GPU; experimental)
+flycast | flyinghead/flycast | 3ca60892cc2d852cec41a49f9398ec0cf22ed15b | . |  | -DLIBRETRO=ON  # Dreamcast (GPU; experimental)
+pokemini | libretro/PokeMini | 132111b76343559860532a1ccc094f93f1ed5650 | .  # Pokemon Mini
+gearcoleco | drhelius/Gearcoleco | c6412a616329fbf01cc5229d7f88db0a04993bb6 | platforms/libretro  # ColecoVision
+freeintv | libretro/FreeIntv | 23fdc03330c31dc7c866ef216a74baf25e4095e5 | .  # Intellivision
+vecx | libretro/libretro-vecx | dccff5402a16d1ea7c112095a8e42632bf149506 | . | HAS_GPU=0  # Vectrex (software renderer)
+o2em | libretro/libretro-o2em | 679d6fec04963f6e70a7ec217e3d0ebb1fe472fc | .  # Odyssey2 / Videopac
+a5200 | libretro/a5200 | 40c6f2f1ad4a3145b328d5baaf010fae6c7e752b | .  # Atari 5200
+atari800 | libretro/libretro-atari800 | 87ed799f7c7f4366f4253169a1cddc7efb9ab80d | .  # Atari 8-bit computers
+virtualjaguar | libretro/virtualjaguar-libretro | cf21e71681b244439e17762811c52b12cd534c64 | .  # Atari Jaguar
+neocd | libretro/neocd_libretro | b1e04c738cb48a1dae0574b8877f6a116d270ca1 | .  # Neo Geo CD
+mednafen_supergrafx | libretro/beetle-supergrafx-libretro | 9c11dcd213a79d57d2c86313971631af801f2cdc | .  # PC Engine SuperGrafx
+bluemsx | libretro/blueMSX-libretro | 75de53a3c851e1e951f09add6b59314cdf06b46b | .  # MSX / MSX2
+puae | libretro/libretro-uae | f239f06419b39829881cd3b4d4511ea4a54df4a3 | .  # Amiga
+fuse | libretro/fuse-libretro | 17dc5532aa29448a764a922a1b99f57d5e308dde | .  # ZX Spectrum
+cap32 | libretro/libretro-cap32 | 53ad3c3757fb8a7db1e77188248414be21ae20a0 | .  # Amstrad CPC
+px68k | libretro/px68k-libretro | d61c37ba7d744137642d0f871fd2296ac3337527 | .  # Sharp X68000
+retro8 | Jakz/retro8 | ecee6594c5b953966ee0515f3edac4032c7ed40f | .  # PICO-8
+prboom | libretro/libretro-prboom | ab781e69a8bdb1e8b086df960b09a786f69850f1 | .  # Doom
+tyrquake | libretro/tyrquake | 956701d7ddddeb57f3ace660482c053c78c07418 | .  # Quake
+nxengine | libretro/nxengine-libretro | fd1c0686f8b4c0aea9b5addbc077e3ad7da23bb7 | .  # Cave Story

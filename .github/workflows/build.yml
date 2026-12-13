@@ -6,45 +6,36 @@ on:
   workflow_dispatch:
 
 jobs:
+  # The cores to build, each at its exact commit: cores.list, shared by the Switch and Windows builds.
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      cores: ${{ steps.read.outputs.cores }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          out = []
+          for line in open("cores.list"):
+              line = line.split("#", 1)[0].strip()
+              if not line:
+                  continue
+              f = [x.strip() for x in line.split("|")] + [""] * 6
+              out.append({"name": f[0], "repo": f[1], "sha": f[2], "dir": f[3] or ".", "make": f[4], "cmake": f[5]})
+          print("cores=" + json.dumps(out))
+          PY
+
   comet:
     name: comet (${{ matrix.name }})
+    needs: list
     runs-on: ubuntu-latest
     container: devkitpro/devkita64:latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: fceumm,           repo: libretro/libretro-fceumm,          dir: . }   # NES
-          - { name: genesis_plus_gx,  repo: libretro/Genesis-Plus-GX,          dir: . }   # Master System, Genesis, Game Gear, Sega CD
-          - { name: picodrive,        repo: libretro/picodrive,                dir: . }   # 32X
-          - { name: pcsx_rearmed,     repo: libretro/pcsx_rearmed,             dir: . }   # PlayStation
-          - { name: mednafen_pce_fast, repo: libretro/beetle-pce-fast-libretro, dir: . }  # PC Engine / TurboGrafx
-          - { name: mednafen_ngp,     repo: libretro/beetle-ngp-libretro,      dir: . }   # Neo Geo Pocket
-          - { name: mednafen_wswan,   repo: libretro/beetle-wswan-libretro,    dir: . }   # WonderSwan
-          - { name: stella2014,       repo: libretro/stella2014-libretro,      dir: . }   # Atari 2600
-          - { name: mupen64plus_next, repo: libretro/mupen64plus-libretro-nx,  dir: . }   # Nintendo 64 (GPU; experimental)
-          - { name: ppsspp,           repo: hrydgard/ppsspp,                   dir: libretro }   # PSP (GPU; experimental)
-          - { name: flycast,          repo: flyinghead/flycast,                dir: ., cmake: "-DLIBRETRO=ON" }  # Dreamcast (GPU; experimental)
-          # added in Lumrift 0.13
-          - { name: pokemini,            repo: libretro/PokeMini,                  dir: . }   # Pokemon Mini
-          - { name: gearcoleco,          repo: drhelius/Gearcoleco,                dir: platforms/libretro }  # ColecoVision
-          - { name: freeintv,            repo: libretro/FreeIntv,                  dir: . }   # Intellivision
-          - { name: vecx,                repo: libretro/libretro-vecx,             dir: ., make: "HAS_GPU=0" }   # Vectrex (software renderer)
-          - { name: o2em,                repo: libretro/libretro-o2em,             dir: . }   # Odyssey2 / Videopac
-          - { name: a5200,               repo: libretro/a5200,                     dir: . }   # Atari 5200
-          - { name: atari800,            repo: libretro/libretro-atari800,         dir: . }   # Atari 8-bit computers
-          - { name: virtualjaguar,       repo: libretro/virtualjaguar-libretro,    dir: . }   # Atari Jaguar
-          - { name: neocd,               repo: libretro/neocd_libretro,            dir: . }   # Neo Geo CD
-          - { name: mednafen_supergrafx, repo: libretro/beetle-supergrafx-libretro, dir: . }  # PC Engine SuperGrafx
-          - { name: bluemsx,             repo: libretro/blueMSX-libretro,          dir: . }   # MSX / MSX2
-          - { name: puae,                repo: libretro/libretro-uae,              dir: . }   # Amiga
-          - { name: fuse,                repo: libretro/fuse-libretro,             dir: . }   # ZX Spectrum
-          - { name: cap32,               repo: libretro/libretro-cap32,            dir: . }   # Amstrad CPC
-          - { name: px68k,               repo: libretro/px68k-libretro,            dir: . }   # Sharp X68000
-          - { name: retro8,              repo: Jakz/retro8,                        dir: . }   # PICO-8
-          - { name: prboom,              repo: libretro/libretro-prboom,           dir: . }   # Doom
-          - { name: tyrquake,            repo: libretro/tyrquake,                  dir: . }   # Quake
-          - { name: nxengine,            repo: libretro/nxengine-libretro,         dir: . }   # Cave Story
+        include: ${{ fromJSON(needs.list.outputs.cores) }}
     steps:
       - uses: actions/checkout@v4
       - name: libretro.h
@@ -52,7 +43,7 @@ jobs:
       - name: Build
         env:
           CORE_CMAKE: ${{ matrix.cmake }}
-        run: bash build-core.sh "${{ matrix.name }}" "${{ matrix.repo }}" "${{ matrix.dir }}" "${{ matrix.make }}"
+        run: bash build-core.sh "${{ matrix.name }}" "${{ matrix.repo }}" "${{ matrix.sha }}" "${{ matrix.dir }}" "${{ matrix.make }}"
       - name: Symbols (GPU cores)
         # comet-<core>.elf.gz: the build with its symbols, so a Switch crash's offsets can be
         # looked up (the "symbolize" workflow). GPU cores only, where the crashes have been.
@@ -77,8 +68,7 @@ jobs:
           retention-days: 14
 
   # Comet for PC (Windows): one comet.exe that loads the libretro core it's given (-L), built with
-  # MSYS2. Lumrift Milky Way installs it from the Store and downloads each core from libretro's
-  # own buildbot, so no core is built or shipped here.
+  # MSYS2. Lumrift Milky Way installs it from the Store, and each core from cores-windows below.
   windows:
     runs-on: windows-latest
     defaults:
@@ -126,8 +116,42 @@ jobs:
           path: lumrift-comet-windows.zip
           retention-days: 14
 
+  # The same cores for Windows, from the same commits: Lumrift Milky Way's Store installs these
+  # (<core>_libretro.dll.zip on the release), so a PC runs exactly what a Switch runs and the two
+  # can play together in Riftplay. A core that won't build here falls back to libretro's own build.
+  cores-windows:
+    name: windows core (${{ matrix.name }})
+    needs: list
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.list.outputs.cores) }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-zlib make git zip unzip
+      - name: Build
+        env:
+          CORE_CMAKE: ${{ matrix.cmake }}
+        run: bash build-core-win.sh "${{ matrix.name }}" "${{ matrix.repo }}" "${{ matrix.sha }}" "${{ matrix.dir }}" "${{ matrix.make }}"
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: core-windows-${{ matrix.name }}
+          path: ${{ matrix.name }}_libretro.dll.zip
+          retention-days: 14
+
   release:
-    needs: [comet, windows]
+    needs: [comet, windows, cores-windows]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -149,7 +173,8 @@ jobs:
             echo "Automatic build of ${GITHUB_SHA::7}."
             echo
             echo "Each comet-<core>.nro is Lumrift Comet built with one libretro core. Lumrift installs these for you;"
-            echo "lumrift-comet-windows.zip is Comet for PC, which Lumrift Milky Way installs from its Store."
+            echo "lumrift-comet-windows.zip is Comet for PC, which Lumrift Milky Way installs from its Store, with"
+            echo "<core>_libretro.dll.zip: the same cores built for Windows from the same commits (cores.list)."
             echo "to run one by hand, start it with a game path. Source for Comet and for every core is attached,"
             echo "as the GPL requires (each core's exact commit is in its .source.txt)."
           } > notes.md
