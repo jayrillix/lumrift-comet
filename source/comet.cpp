@@ -744,12 +744,55 @@ static void videoCb(const void* data, unsigned w, unsigned h, size_t pitch) {
     lastH = h;
 }
 
+// Sound goes to the Switch a frame's worth at a time. An emulator's frame rate never exactly
+// matches the screen's 60 Hz (SNES 60.1, many NTSC systems 59.94), and some frames take longer
+// than others (N64), so the waiting sound slowly drains or piles up; dropping or running out made
+// pops and static. Instead the pace is nudged (at most half a percent, too little to hear) to keep
+// about 70 ms waiting: each frame's sound is stretched or squeezed a little to fit.
+static struct {
+    double pos = 0;            // where the next output sample falls in the incoming sound
+    int16_t last[2] = {0, 0};  // the previous frame's last sample, to blend from
+    bool primed = false;
+} AR;
+
+static void audioReset() {
+    AR = {};
+}
+
 static void queueAudio(const int16_t* d, size_t frames) {
-    if (!P.audio) return;
-    // Keep latency bounded: if more than ~120 ms is waiting, drop this batch.
-    Uint32 queued = SDL_GetQueuedAudioSize(P.audio);
-    if (queued > (Uint32)(P.sampleRate * 4 * 0.12)) return;
-    SDL_QueueAudio(P.audio, d, (Uint32)(frames * 4));
+    if (!P.audio || !frames) return;
+    const double perSec = P.sampleRate * 4;  // bytes of sound a second (16-bit stereo)
+    double waiting = SDL_GetQueuedAudioSize(P.audio) / perSec;
+    if (waiting > 0.25) return;  // far too much (after a pause or fast-forward): let it play out
+    const double target = 0.07;
+    if (waiting < 0.005 && !AR.primed) {  // empty (start, or after a stall): a little silence first
+        static int16_t quiet[2 * 1024];
+        size_t pad = std::min<size_t>(1024, (size_t)(P.sampleRate * 0.03));
+        SDL_QueueAudio(P.audio, quiet, (Uint32)(pad * 4));
+        waiting += pad * 4 / perSec;
+    }
+    AR.primed = waiting > 0.005;
+    double adjust = std::clamp((target - waiting) / target, -1.0, 1.0) * 0.005;
+    double step = 1.0 / (1.0 + adjust);  // input samples per output sample
+    static std::vector<int16_t> out;
+    out.clear();
+    out.reserve((size_t)(frames / step) * 2 + 8);
+    // Linear blend between neighbouring samples; position -1 is the previous frame's last sample.
+    double pos = AR.pos;
+    while (pos < (double)frames - 1) {
+        long i = (long)std::floor(pos);
+        double f = pos - i;
+        for (int c = 0; c < 2; c++) {
+            double a = i < 0 ? AR.last[c] : d[i * 2 + c];
+            double b = d[(i + 1) * 2 + c];
+            out.push_back((int16_t)std::lround(a + (b - a) * f));
+        }
+        pos += step;
+    }
+    AR.pos = pos - (double)(frames - 1) - 1.0;  // carried into the next frame (relative to its first sample, minus one)
+    AR.last[0] = d[(frames - 1) * 2];
+    AR.last[1] = d[(frames - 1) * 2 + 1];
+    if (!out.empty()) SDL_QueueAudio(P.audio, out.data(), (Uint32)(out.size() * 2));
 }
 
 static void audioSampleCb(int16_t l, int16_t r) {
@@ -2217,7 +2260,7 @@ static MenuResult pauseMenu() {
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus)))
         SDL_Delay(10);
     if (P.audio) {
-        SDL_ClearQueuedAudio(P.audio);
+        { SDL_ClearQueuedAudio(P.audio); audioReset(); }
         SDL_PauseAudioDevice(P.audio, 0);
     }
     return result;
@@ -2652,7 +2695,7 @@ int main(int argc, char** argv) {
                 if (RW.step()) {
                     runCore();
                     P.audioBuf.clear();
-                    if (P.audio) SDL_ClearQueuedAudio(P.audio);
+                    if (P.audio) { SDL_ClearQueuedAudio(P.audio); audioReset(); }
                 }
             } else {
                 int runs = fast ? 3 : 1;
