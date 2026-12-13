@@ -101,6 +101,8 @@ jobs:
           cp README-PC.txt $out/README.txt
           cp rc/LICENSE $out/LICENSE-rcheevos.txt 2>/dev/null || true
           for d in $(ldd comet.exe | grep -i ucrt64 | awk '{print $3}'); do cp "$d" $out/; done
+          # The runtime some cores use (threads, C++): next to comet.exe, where Windows finds them.
+          for d in libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do cp -n /ucrt64/bin/$d $out/ 2>/dev/null || true; done
           # MSYS2's SDL2 is sdl2-compat (on SDL3); ship the SDL project's own SDL2, as Lumrift does.
           v=2.32.10
           curl -fsSL -o sdl2.zip "https://github.com/libsdl-org/SDL/releases/download/release-$v/SDL2-$v-win32-x64.zip"
@@ -138,7 +140,7 @@ jobs:
           update: false
           install: >-
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-zlib make git zip unzip
+            mingw-w64-ucrt-x86_64-zlib mingw-w64-ucrt-x86_64-nasm make git zip unzip
       - name: Build
         env:
           CORE_CMAKE: ${{ matrix.cmake }}
