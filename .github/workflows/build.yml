@@ -150,6 +150,7 @@ jobs:
         with:
           name: core-windows-${{ matrix.name }}
           path: ${{ matrix.name }}_libretro.dll.zip
+          if-no-files-found: ignore
           retention-days: 14
 
   release:
