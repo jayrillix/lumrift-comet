@@ -43,6 +43,7 @@
 #include "libretro.h"
 #include "achievements.h"
 #include "phonepad.h"
+#include "riftplay.h"
 #include "qr.h"
 #ifdef COMET_PC
 #include "pc/core_dl.h"
@@ -941,8 +942,14 @@ static uint64_t stickAsDpad(unsigned port) {
     return d;
 }
 
-static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsigned id) {
-    if (port > 3) return 0;
+// One player's controller as the game sees it: this device's own buttons and sticks, or in a
+// Riftplay game the two players' (port 1 the host's, port 2 the friend's).
+static bool g_netFrame = false;
+static riftplay::Pad g_net[2];
+static bool g_netGuest = false;  // playing the Riftplay host's game: none of its saves are this player's
+
+static riftplay::Pad padOf(unsigned port) {
+    riftplay::Pad p;
     uint64_t h = P.held[port];
     if (!analogCore()) h |= stickAsDpad(port);
     if (G.swapAB) {
@@ -950,20 +957,34 @@ static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsi
         h = (h & ~(uint64_t)(HidNpadButton_A | HidNpadButton_B)) | (a ? HidNpadButton_B : 0) | (b ? HidNpadButton_A : 0);
     }
     if (port == 0 && G.hotkeys) h &= ~(uint64_t)(HidNpadButton_ZL | HidNpadButton_ZR);  // they rewind / fast-forward
+    p.mask = retroMaskOf(h);
+    for (int s = 0; s < 2; s++) {
+        p.ax[s * 2] = (int16_t)std::clamp((int)P.sticks[port][s].x, -0x7fff, 0x7fff);
+        p.ax[s * 2 + 1] = (int16_t)std::clamp(-(int)P.sticks[port][s].y, -0x7fff, 0x7fff);  // libretro: +y is down
+    }
+    return p;
+}
+
+static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsigned id) {
+    if (port > 3) return 0;
+    riftplay::Pad p;
+    if (g_netFrame) {
+        if (port < 2) p = g_net[port];
+    } else {
+        p = padOf(port);
+    }
     device &= RETRO_DEVICE_MASK;
     if (device == RETRO_DEVICE_JOYPAD) {
-        uint16_t m = retroMaskOf(h);
-        if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)m;
-        return id < 16 && (m & (1u << id)) ? 1 : 0;
+        if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)p.mask;
+        return id < 16 && (p.mask & (1u << id)) ? 1 : 0;
     }
 #ifdef COMET_PC
-    if (device == RETRO_DEVICE_KEYBOARD) return port == 0 && pcKeyHeld(id) ? 1 : 0;  // computer systems
+    if (device == RETRO_DEVICE_KEYBOARD) return port == 0 && !g_netFrame && pcKeyHeld(id) ? 1 : 0;  // computer systems
 #endif
     if (device == RETRO_DEVICE_ANALOG) {
-        if (index == RETRO_DEVICE_INDEX_ANALOG_BUTTON) return id < 16 && (retroMaskOf(h) & (1u << id)) ? 0x7fff : 0;
-        const HidAnalogStickState& s = P.sticks[port][index == RETRO_DEVICE_INDEX_ANALOG_RIGHT ? 1 : 0];
-        int v = id == RETRO_DEVICE_ID_ANALOG_X ? s.x : -s.y;  // libretro: +y is down
-        return (int16_t)std::clamp(v, -0x7fff, 0x7fff);
+        if (index == RETRO_DEVICE_INDEX_ANALOG_BUTTON) return id < 16 && (p.mask & (1u << id)) ? 0x7fff : 0;
+        int s = index == RETRO_DEVICE_INDEX_ANALOG_RIGHT ? 1 : 0;
+        return p.ax[s * 2 + (id == RETRO_DEVICE_ID_ANALOG_X ? 0 : 1)];
     }
     return 0;
 }
@@ -1179,6 +1200,7 @@ static void loadSram() {
 }
 
 static void saveSram() {
+    if (g_netGuest) return;
     size_t n = retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
     void* p = retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
     if (!n || !p) return;
@@ -1251,6 +1273,7 @@ static void writeResumeInfo() {
 static bool g_safetyReady = false;  // only once the game (and any resume point) is running
 static Uint32 g_safetyLast = 0;
 static void safetySave(const char* why) {
+    if (g_netGuest) return;
     if (!g_safetyReady || (g_safetyLast && SDL_GetTicks() - g_safetyLast < 20000)) return;
     g_safetyLast = SDL_GetTicks();
     saveSram();
@@ -2123,6 +2146,11 @@ static MenuResult pauseMenu() {
                     open = false;
                     break;
                 case M_LOAD:
+                    if (riftplay::playing()) {  // the two games would no longer match
+                        toast("Load state is off while you play with a friend");
+                        open = false;
+                        break;
+                    }
                     toast(loadState(slot) ? "Loaded slot %d" : "Nothing saved in slot %d", slot);
                     RW.reset();
                     ra::reset();
@@ -2300,13 +2328,59 @@ static std::string loadGame(const std::string& path) {
     return "";
 }
 
+// --- Riftplay ------------------------------------------------------------------------------------
+// The host's emulator settings go with its game, so both run the same way.
+static std::string optionsText() {
+    std::string t;
+    for (auto& kv : P.options)
+        if (kv.second.cur < kv.second.values.size()) t += kv.first + "=" + kv.second.values[kv.second.cur] + "\n";
+    return t;
+}
+static void applyOptions(const std::string& t) {
+    size_t at = 0;
+    while (at < t.size()) {
+        size_t nl = t.find('\n', at);
+        std::string line = t.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = nl == std::string::npos ? t.size() : nl + 1;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto it = P.options.find(line.substr(0, eq));
+        if (it == P.options.end()) continue;
+        auto& v = it->second.values;
+        auto f = std::find(v.begin(), v.end(), line.substr(eq + 1));
+        if (f != v.end() && (size_t)(f - v.begin()) != it->second.cur) {
+            it->second.cur = (size_t)(f - v.begin());
+            P.optionsChanged = true;  // for this game only: nothing is saved
+        }
+    }
+}
+
+// While Riftplay waits (for the friend, the game, or their buttons): the screen with what it's
+// waiting for, without running the game.
+static void riftWaitScreen() {
+    std::string w = riftplay::waitingFor();
+    if (!w.empty() && strcmp(P.toast, w.c_str()) != 0) toast("%s", w.c_str());
+    if (!w.empty()) P.toastUntil = SDL_GetTicks() + 1500;
+    if (w.empty() && g_direct) {  // a moment's wait while the game draws itself: nothing to add
+        SDL_Delay(1);
+        return;
+    }
+    drawGame();
+    drawToast();
+    drawBanner();
+    SDL_RenderPresent(P.ren);
+}
+
 int main(int argc, char** argv) {
-    std::string game, ret = DEFAULT_RETURN, corePath;
-    bool resume = false;
+    std::string game, ret = DEFAULT_RETURN, corePath, riftUrl, riftName;
+    bool resume = false, riftHost = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--return" && i + 1 < argc) ret = argv[++i];
         else if (a == "--resume") resume = true;  // Lumrift's Continue: start from the resume point
+        else if (a == "--riftplay" && i + 1 < argc) riftUrl = argv[++i];  // a game with a friend (riftplay.h)
+        else if (a == "--riftplay-host") riftHost = true;
+        else if (a == "--riftplay-name" && i + 1 < argc) riftName = argv[++i];
         else if ((a == "-L" || a == "--core") && i + 1 < argc) corePath = argv[++i];  // PC: the core file
         else if (game.empty()) game = a;
     }
@@ -2474,6 +2548,15 @@ int main(int argc, char** argv) {
         ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
         logLine("achievements: %s", ra::signedIn() ? "signing in" : "off (not signed in)");
 
+        bool rift = false;
+        if (!riftUrl.empty()) {
+            std::string rerr;
+            rift = riftplay::start(riftUrl, riftHost, riftName, rerr);
+            if (!rift) toast("%s", rerr.c_str());
+            resumePending = false;  // Riftplay starts from the host's game as it is
+            logLine("riftplay: %s (%s)", rift ? "started" : rerr.c_str(), riftHost ? "host" : "friend");
+        }
+
         Uint32 lastSave = SDL_GetTicks();
         while (P.running && appletMainLoop()) {
             for (int i = 0; i < 4; i++) {
@@ -2503,10 +2586,67 @@ int main(int argc, char** argv) {
                 if (pauseMenu() == MENU_QUIT) break;
                 continue;
             }
+            g_netFrame = false;
+            if (rift) {
+                std::string m = riftplay::takeMessage();
+                if (!m.empty()) {
+                    toast("%s", m.c_str());
+                    logLine("riftplay: %s", m.c_str());
+                }
+                if (!riftplay::active()) {
+                    rift = false;  // ended: this player goes on alone
+                    if (g_netGuest) toast("Playing on your own. It's your friend's game, so nothing in it is saved");
+                } else if (!riftplay::playing()) {
+                    if (g_frame >= 3) {  // the first frames run as usual: some emulators can't save a state before
+                        riftplay::ready();
+                        if (riftplay::stateWanted()) {
+                            size_t n = retro_serialize_size();
+                            coreContext();
+                            bool ok = n && stateBuffer(n) && retro_serialize(g_stateBuf.data(), n);
+                            menuContext();
+                            if (ok) riftplay::sendState(g_stateBuf.data(), n, optionsText());
+                            logLine("riftplay: game sent (%u KB)", (unsigned)(n >> 10));
+                        }
+                        if (size_t n = riftplay::stateArrived()) {
+                            std::string opts;
+                            if (stateBuffer(n) && riftplay::takeState(g_stateBuf.data(), n, opts)) {
+                                applyOptions(opts);
+                                if (P.optionsChanged) runCore();  // the emulator takes the host's settings on a frame
+                                P.audioBuf.clear();
+                                coreContext();
+                                bool ok = retro_unserialize(g_stateBuf.data(), n);
+                                menuContext();
+                                logLine("riftplay: host's game %s", ok ? "loaded" : "couldn't be loaded");
+                                if (ok) {
+                                    g_netGuest = true;
+                                    RW.reset();
+                                    ra::reset();
+                                    riftplay::stateLoaded();
+                                } else {
+                                    riftplay::stop();
+                                    rift = false;
+                                    toast("Riftplay: couldn't load the game. Check that you both have the same game");
+                                }
+                            }
+                        }
+                        if (rift) {
+                            riftWaitScreen();
+                            continue;
+                        }
+                    }
+                } else {
+                    if (!riftplay::frame(padOf(0), g_net[0], g_net[1])) {
+                        riftWaitScreen();
+                        continue;
+                    }
+                    g_netFrame = true;
+                }
+            }
             g_frame++;
             g_direct = HW.on && HW.directOk && G.fast3d && !overlayWanted();
-            bool rewinding = G.hotkeys && (P.held[0] & HidNpadButton_ZL);
-            bool fast = G.hotkeys && (P.held[0] & HidNpadButton_ZR) && !rewinding;
+            // No rewinding or fast-forward with a friend: both games have to stay the same.
+            bool rewinding = !g_netFrame && G.hotkeys && (P.held[0] & HidNpadButton_ZL);
+            bool fast = !g_netFrame && G.hotkeys && (P.held[0] & HidNpadButton_ZR) && !rewinding;
             if (rewinding) {
                 // Step back and show that moment (no sound while rewinding).
                 if (RW.step()) {
@@ -2519,7 +2659,7 @@ int main(int argc, char** argv) {
                 for (int r = 0; r < runs; r++) {
                     runCore();
                     ra::frame();
-                    if (G.hotkeys) RW.capture();  // no rewind history unless rewind is on
+                    if (G.hotkeys && !g_netFrame) RW.capture();  // no rewind history unless rewind is on
                     if (r < runs - 1) P.audioBuf.clear();  // fast-forward: keep one frame's sound
                 }
                 if (!P.audioBuf.empty()) {
@@ -2571,6 +2711,7 @@ int main(int argc, char** argv) {
             }
         }
         logLine("quitting");
+        riftplay::stop();  // tells the friend
         g_safetyReady = false;
 #ifndef COMET_PC
         psmExit();
@@ -2579,7 +2720,7 @@ int main(int argc, char** argv) {
         phonepad::stop();
         saveSram();
         logLine("saving the resume state");
-        if (saveState(-1)) writeResumeInfo();  // so Lumrift can offer "continue where you left off", on any device
+        if (!g_netGuest && saveState(-1)) writeResumeInfo();  // so Lumrift can offer "continue where you left off", on any device
         ra::shutdown();
         // Sound off first: if a core fails while closing, SDL's sound thread isn't left running.
         if (P.audio) {
