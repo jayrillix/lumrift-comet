@@ -23,8 +23,12 @@ if [ -n "${CORE_CMAKE:-}" ]; then
 else
     mk=(make)
     [ -f Makefile.libretro ] && mk=(make -f Makefile.libretro)
+    win=""
+    # Mupen64Plus-Next only sets up its 64-bit Windows build (dynarec, nasm -f win64) for MINGW64;
+    # UCRT64 is the same 64-bit MinGW.
+    [ "$name" = mupen64plus_next ] && win="MSYSTEM=MINGW64"
     # shellcheck disable=SC2086
-    "${mk[@]}" platform=win -j"$(nproc)" $extra > /tmp/core.log 2>&1 || fail "core build failed" /tmp/core.log
+    "${mk[@]}" platform=win -j"$(nproc)" $extra $win > /tmp/core.log 2>&1 || fail "core build failed" /tmp/core.log
 fi
 dll=$(find "$(pwd)" -name "*_libretro.dll" | head -n 1)
 [ -n "$dll" ] || fail "no _libretro.dll produced" /tmp/core.log
