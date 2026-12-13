@@ -26,7 +26,7 @@ else
     # shellcheck disable=SC2086
     "${mk[@]}" platform=win -j"$(nproc)" $extra > /tmp/core.log 2>&1 || fail "core build failed" /tmp/core.log
 fi
-dll=$(find . -name "*_libretro.dll" | head -n 1)
+dll=$(find "$(pwd)" -name "*_libretro.dll" | head -n 1)
 [ -n "$dll" ] || fail "no _libretro.dll produced" /tmp/core.log
 cd "$root"
 mkdir -p out-win

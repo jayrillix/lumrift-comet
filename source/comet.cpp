@@ -2398,6 +2398,41 @@ static void applyOptions(const std::string& t) {
     }
 }
 
+// Which emulator build this is, for Riftplay: both players need the very same one. Comet's own
+// builds know their core's commit (the Switch from its build, a PC from the .source.txt the Store
+// puts next to the core); any other core gives its name and version.
+static std::string coreIdentity(const std::string& corePath) {
+#ifdef COMET_PC
+    std::string p = SD(corePath.c_str());
+    size_t dot = p.find_last_of('.');
+    std::vector<uint8_t> txt;
+    if (dot != std::string::npos && readFile(p.substr(0, dot) + ".source.txt", txt)) {
+        std::string t(txt.begin(), txt.end());
+        size_t sp = t.find(' ');
+        if (sp != std::string::npos) {
+            std::string repo = t.substr(0, sp), sha = t.substr(sp + 1);
+            while (!sha.empty() && (sha.back() == '\n' || sha.back() == '\r' || sha.back() == ' ')) sha.pop_back();
+            if (!repo.empty() && sha.size() >= 7) return repo + "@" + sha;
+        }
+    }
+#else
+    (void)corePath;
+#ifdef COMET_CORE_SOURCE
+    if (strcmp(COMET_CORE_SOURCE, "unknown") != 0) return COMET_CORE_SOURCE;
+#endif
+#endif
+    return std::string(COMET_CORE) + " " + (P.sys.library_version ? P.sys.library_version : "");
+}
+
+// A fingerprint of the game's memory, to check both Riftplay games are still the same.
+static bool memoryHash(uint32_t& out) {
+    size_t n = retro_get_memory_size(RETRO_MEMORY_SYSTEM_RAM);
+    const uint8_t* d = (const uint8_t*)retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
+    if (!n || !d) return false;
+    out = (uint32_t)crc32(crc32(0L, Z_NULL, 0), d, (uInt)n);
+    return true;
+}
+
 // While Riftplay waits (for the friend, the game, or their buttons): the screen with what it's
 // waiting for, without running the game.
 static void riftWaitScreen() {
@@ -2594,7 +2629,7 @@ int main(int argc, char** argv) {
         bool rift = false;
         if (!riftUrl.empty()) {
             std::string rerr;
-            rift = riftplay::start(riftUrl, riftHost, riftName, rerr);
+            rift = riftplay::start(riftUrl, riftHost, riftName, coreIdentity(corePath), rerr);
             if (!rift) toast("%s", rerr.c_str());
             resumePending = false;  // Riftplay starts from the host's game as it is
             logLine("riftplay: %s (%s)", rift ? "started" : rerr.c_str(), riftHost ? "host" : "friend");
@@ -2637,7 +2672,11 @@ int main(int argc, char** argv) {
                     logLine("riftplay: %s", m.c_str());
                 }
                 if (!riftplay::active()) {
-                    rift = false;  // ended: this player goes on alone
+                    rift = false;  // ended: this player goes on alone, told why
+                    for (std::string why; !(why = riftplay::takeMessage()).empty();) {
+                        toast("%s", why.c_str());
+                        logLine("riftplay: %s", why.c_str());
+                    }
                     if (g_netGuest) toast("Playing on your own. It's your friend's game, so nothing in it is saved");
                 } else if (!riftplay::playing()) {
                     if (g_frame >= 3) {  // the first frames run as usual: some emulators can't save a state before
@@ -2701,6 +2740,10 @@ int main(int argc, char** argv) {
                 int runs = fast ? 3 : 1;
                 for (int r = 0; r < runs; r++) {
                     runCore();
+                    if (g_netFrame && riftplay::hashDue()) {  // both games still the same?
+                        uint32_t h;
+                        if (memoryHash(h)) riftplay::frameHash(riftplay::lastFrame(), h);
+                    }
                     ra::frame();
                     if (G.hotkeys && !g_netFrame) RW.capture();  // no rewind history unless rewind is on
                     if (r < runs - 1) P.audioBuf.clear();  // fast-forward: keep one frame's sound

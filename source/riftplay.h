@@ -28,7 +28,8 @@ struct Pad {
     int16_t ax[4] = {0, 0, 0, 0};    // left x, left y, right x, right y (libretro: +y is down)
 };
 
-bool start(const std::string& roomUrl, bool host, const std::string& friendName, std::string& err);
+// coreId: which emulator build this is ("<repo>@<commit>" for Comet's own builds): both players need the same.
+bool start(const std::string& roomUrl, bool host, const std::string& friendName, const std::string& coreId, std::string& err);
 bool active();    // a Riftplay game (connecting, starting or playing)
 bool playing();   // in lockstep: frames run only with both players' buttons
 bool isHost();
@@ -44,6 +45,12 @@ void stateLoaded();                              // friend: loaded; play starts
 // Each frame while playing: this player's buttons in; true once both players' buttons for the next
 // frame are here (p1 is the host's, p2 the friend's), false to wait.
 bool frame(const Pad& mine, Pad& p1, Pad& p2);
+
+// Staying in sync: after a frame for which hashDue() is true, give a hash of the game's memory.
+// If the two games turn out different, the host's game is sent again and play goes on from it.
+bool hashDue();
+uint32_t lastFrame();
+void frameHash(uint32_t frame, uint32_t hash);
 
 std::string waitingFor();   // while play can't go on: what it waits for, for the screen ("" otherwise)
 std::string takeMessage();  // something to show once ("Sam joined", "Playing directly")

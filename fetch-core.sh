@@ -16,7 +16,8 @@ mkdir core-src
     git remote add origin "https://github.com/$repo"
     git fetch -q --depth 1 origin "$sha"
     git checkout -q FETCH_HEAD
-    git submodule update -q --init --recursive --depth 1 || git submodule update -q --init --recursive
+    # Like a recursive clone: a broken link deep inside (a submodule's own submodule) doesn't stop it.
+    git submodule update -q --init --recursive --depth 1 || git submodule update -q --init --recursive || true
 ) > /tmp/clone.log 2>&1 || { echo "::error title=$name::couldn't get $repo at $sha"; tail -n 30 /tmp/clone.log; exit 1; }
 echo "$repo $sha" > "comet-$name.source.txt"
 # A few cores need small fixes (patches/<name>.sh); each fix checks the file it changes first.

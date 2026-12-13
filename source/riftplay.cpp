@@ -13,6 +13,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -433,6 +434,19 @@ std::vector<uint8_t> g_stateOut;          // host: to send
 std::string g_optionsOut;
 uint32_t g_waitSince = 0;
 
+// Same emulator on both sides ("repo@commit" of its core, or its name and version)
+std::string g_coreId, g_theirCoreId;
+bool g_versionOk = false;
+
+// Staying in sync: both hash the game's memory every HASH_EVERY frames and compare. If the games
+// drift apart (it can happen between a Switch and a PC), the host sends its game again ("epoch":
+// each fresh start has its own number, so leftovers from before are ignored).
+const uint32_t HASH_EVERY = 180;
+uint8_t g_epoch = 0;
+std::map<uint32_t, uint32_t> g_myHash, g_theirHash;
+int g_resyncs = 0;
+uint32_t g_resyncWindow = 0;
+
 // Playing
 riftplay::Pad g_mine[RING], g_theirs[RING];
 uint32_t g_nextMine = 0;     // frames of my buttons decided
@@ -487,6 +501,7 @@ std::string buttonsPacket() {
     uint32_t from = std::max(g_theyHave, g_nextMine > (uint32_t)RESEND ? g_nextMine - RESEND : 0u);
     uint32_t n = std::min<uint32_t>(g_nextMine - from, 255);
     std::string m = "I";
+    m += (char)g_epoch;
     put32(m, from);
     m += (char)n;
     for (uint32_t f = from; f < from + n; f++) {
@@ -521,6 +536,58 @@ void startPlaying() {
     g_heard = nowMs();
 }
 
+// A fresh start of lockstep (the first, or after getting back in sync).
+void resetFrames() {
+    g_cur = g_nextMine = g_haveTheirs = g_theyHave = 0;
+    g_myHash.clear();
+    g_theirHash.clear();
+    g_stallSince = 0;
+}
+
+// The games no longer match: the host sends its game again (the friend asks the host to).
+void outOfSync() {
+    if (!g_playing) return;
+    uint32_t now = nowMs();
+    if (!g_resyncWindow || now - g_resyncWindow > 5 * 60000) { g_resyncWindow = now; g_resyncs = 0; }
+    if (++g_resyncs > 4) {
+        endLocked("Riftplay: this game keeps drifting apart between your two devices. You're playing on your own now");
+        return;
+    }
+    if (g_host) {
+        g_epoch++;
+        g_playing = false;
+        resetFrames();
+        g_stateWanted = true;
+        g_stateSent = false;
+        say("Riftplay: getting back in sync with " + g_friend);
+    } else {
+        std::string y = "Y";
+        y += (char)g_epoch;
+        g_roomOut.push_back(y);
+    }
+}
+
+void compareHashes() {
+    for (auto it = g_myHash.begin(); it != g_myHash.end();) {
+        auto t = g_theirHash.find(it->first);
+        if (t == g_theirHash.end()) { ++it; continue; }
+        bool same = t->second == it->second;
+        g_theirHash.erase(t);
+        it = g_myHash.erase(it);
+        if (!same) { outOfSync(); return; }
+    }
+    while (g_myHash.size() > 64) g_myHash.erase(g_myHash.begin());
+    while (g_theirHash.size() > 64) g_theirHash.erase(g_theirHash.begin());
+}
+
+// Different versions of an emulator can't play together. Unknown versions (an emulator not from
+// Comet's own builds) are let through: the memory check catches games that drift.
+bool sameEmulator(const std::string& a, const std::string& b) {
+    bool ka = a.find('@') != std::string::npos, kb = b.find('@') != std::string::npos;
+    if (ka && kb) return a == b;
+    return true;
+}
+
 void handle(const std::string& m, bool direct) {
     if (m.empty()) return;
     const uint8_t* p = (const uint8_t*)m.data();
@@ -531,6 +598,26 @@ void handle(const std::string& m, bool direct) {
         g_friendHere = true;
         g_addrsChanged = !g_myAddrs.empty();  // tell them where to find us
         g_askSent = false;                     // a friend who joined again asks again
+        g_roomOut.push_back("V" + g_coreId);
+        break;
+    case 'V':
+        g_theirCoreId = m.substr(1);
+        if (!sameEmulator(g_coreId, g_theirCoreId)) {
+            g_roomOut.push_back("V" + g_coreId);  // so they see it too
+            endLocked("Riftplay: you and " + g_friend + " have different versions of this emulator. Update Comet in the Store on both, then try again");
+        } else {
+            if (!g_versionOk && !g_host) g_roomOut.push_back("V" + g_coreId);  // the host hears ours too
+            g_versionOk = true;
+        }
+        break;
+    case 'Y':
+        if (g_host && g_playing && m.size() >= 2 && (uint8_t)m[1] == g_epoch) outOfSync();
+        break;
+    case 'D':
+        if (m.size() >= 10 && (uint8_t)m[1] == g_epoch && g_playing) {
+            g_theirHash[get32(p + 2)] = get32(p + 6);
+            compareHashes();
+        }
         break;
     case 'L':
         g_friendHere = false;
@@ -575,10 +662,17 @@ void handle(const std::string& m, bool direct) {
         if (g_host) g_stateWanted = true, g_stateSent = false;
         break;
     case 'Z':
-        if (!g_host && m.size() >= 9) {
-            g_stateRaw = get32(p + 1);
-            g_stateSize = get32(p + 5);
-            g_options = m.substr(9);
+        if (!g_host && m.size() >= 10) {
+            if ((uint8_t)m[1] != g_epoch || g_playing) {  // the host sends its game again: back in sync
+                g_epoch = (uint8_t)m[1];
+                g_playing = false;
+                g_startSent = false;
+                resetFrames();
+                say("Riftplay: getting back in sync with " + g_friend);
+            }
+            g_stateRaw = get32(p + 2);
+            g_stateSize = get32(p + 6);
+            g_options = m.substr(10);
             g_stateBuf.clear();
             g_stateBuf.reserve(g_stateSize);
         }
@@ -590,15 +684,16 @@ void handle(const std::string& m, bool direct) {
         }
         break;
     case 'R':
-        if (g_host && !g_playing && g_active) {
+        if (g_host && !g_playing && g_active && m.size() >= 2 && (uint8_t)m[1] == g_epoch) {
             startPlaying();
             say("Riftplay: playing with " + g_friend + (g_direct ? " (directly)" : ""));
         }
         break;
     case 'I': {
-        if (m.size() < 10) break;
+        if (m.size() < 11 || (uint8_t)m[1] != g_epoch) break;  // from before getting back in sync
+        p++;
         uint32_t from = get32(p + 1), n = p[5];
-        if (m.size() < 6 + n * 10 + 4) break;
+        if (m.size() < 7 + n * 10 + 4) break;
         for (uint32_t i = 0; i < n; i++) {
             uint32_t f = from + i;
             if (f < g_haveTheirs || f >= g_haveTheirs + RING / 2) continue;
@@ -667,7 +762,7 @@ void readUdp() {
             g_heard = nowMs();
             continue;
         }
-        if (g_direct && sameAddr(from, g_peer) && (buf[0] == 'I' || buf[0] == 'P' || buf[0] == 'Q' || buf[0] == 'B')) {
+        if (g_direct && sameAddr(from, g_peer) && (buf[0] == 'I' || buf[0] == 'P' || buf[0] == 'Q' || buf[0] == 'B' || buf[0] == 'D')) {
             g_lastDirect = nowMs();
             handle(std::string((const char*)buf, n), true);
         }
@@ -774,13 +869,14 @@ void run() {
                 }
             }
             // The friend asks for the game once both are ready.
-            if (!g_host && g_friendHere && g_selfReady && !g_askSent) {
+            if (!g_host && g_friendHere && g_selfReady && g_versionOk && !g_askSent) {
                 g_roomOut.push_back("A");
                 g_askSent = true;
             }
             // Host: the state, in pieces.
             if (g_host && !g_stateOut.empty()) {
                 std::string z = "Z";
+                z += (char)g_epoch;
                 put32(z, g_stateRaw);
                 put32(z, (uint32_t)g_stateOut.size());
                 z += g_optionsOut;
@@ -826,7 +922,16 @@ void run() {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     }
-    // Leaving: say so both ways.
+    // Leaving: anything still to say (such as our version, when they don't match), then goodbye both ways.
+    {
+        std::deque<std::string> left;
+        {
+            std::lock_guard<std::mutex> l(g_mu);
+            left.swap(g_roomOut);
+        }
+        for (auto& m : left)
+            if (room.open && m[0] != 'I' && m[0] != 'P') room.send(m);
+    }
     if (room.open) room.send("B");
     {
         std::lock_guard<std::mutex> l(g_mu);
@@ -837,8 +942,9 @@ void run() {
 
 }  // namespace
 
-bool start(const std::string& roomUrl, bool host, const std::string& friendName, std::string& err) {
+bool start(const std::string& roomUrl, bool host, const std::string& friendName, const std::string& coreId, std::string& err) {
     if (g_run) return true;
+    g_coreId = coreId;
     if (roomUrl.rfind("wss://", 0) != 0 || roomUrl.find("/api/riftplay/") == std::string::npos) {
         err = "Riftplay: this isn't a Riftplay room";
         return false;
@@ -876,7 +982,7 @@ void ready() { std::lock_guard<std::mutex> l(g_mu); g_selfReady = true; }
 
 bool stateWanted() {
     std::lock_guard<std::mutex> l(g_mu);
-    return g_active && g_host && g_stateWanted && !g_stateSent;
+    return g_active && g_host && g_stateWanted && !g_stateSent && g_versionOk;
 }
 
 void sendState(const uint8_t* state, size_t size, const std::string& options) {
@@ -917,7 +1023,9 @@ void stateLoaded() {
     std::lock_guard<std::mutex> l(g_mu);
     if (!g_active) return;
     startPlaying();
-    g_roomOut.push_back("R");
+    std::string r = "R";
+    r += (char)g_epoch;
+    g_roomOut.push_back(r);
     g_startSent = true;
     say("Riftplay: playing with " + g_friend + (g_direct ? " (directly)" : ""));
 }
@@ -940,6 +1048,28 @@ bool frame(const Pad& mine, Pad& p1, Pad& p2) {
     g_cur++;
     g_stallSince = 0;
     return true;
+}
+
+uint32_t lastFrame() {
+    std::lock_guard<std::mutex> l(g_mu);
+    return g_cur ? g_cur - 1 : 0;
+}
+
+bool hashDue() {
+    std::lock_guard<std::mutex> l(g_mu);
+    return g_playing && g_cur && (g_cur - 1) % HASH_EVERY == HASH_EVERY - 1;
+}
+
+void frameHash(uint32_t frame, uint32_t hash) {
+    std::lock_guard<std::mutex> l(g_mu);
+    if (!g_playing) return;
+    g_myHash[frame] = hash;
+    std::string d = "D";
+    d += (char)g_epoch;
+    put32(d, frame);
+    put32(d, hash);
+    sendFast(d);
+    compareHashes();
 }
 
 std::string waitingFor() {
