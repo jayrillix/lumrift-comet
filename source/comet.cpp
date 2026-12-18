@@ -1218,9 +1218,17 @@ static bool envCb(unsigned cmd, void* data) {
 }
 
 // --- saves -----------------------------------------------------------------------------------
-static std::string sramPath() { return P.saveDir + "/" + P.gameBase + ".srm"; }
+// --saves-from <folder>: a game that Lumrift's built-in engine usually plays (SNES), here for
+// Riftplay. Its in-game save and resume point stay where that engine keeps them, so there's only
+// ever one of each. Save states made in Comet's menu are still Comet's.
+static std::string g_engineDir;
+static std::string sramPath() {
+    if (!g_engineDir.empty()) return g_engineDir + "/saves/" + COMET_CORE + "/" + P.gameBase + ".srm";
+    return P.saveDir + "/" + P.gameBase + ".srm";
+}
 // Slot 0 is ".state", others ".state1".."state9"; slot -1 is the automatic one saved on quit.
 static std::string statePath(int slot) {
+    if (slot < 0 && !g_engineDir.empty()) return g_engineDir + "/states/" + COMET_CORE + "/" + P.gameBase + ".auto";
     return P.saveDir + "/" + P.gameBase + (slot < 0 ? ".auto" : ".state" + (slot ? std::to_string(slot) : ""));
 }
 
@@ -1295,7 +1303,8 @@ static void writeResumeInfo() {
     const char* platform = "Switch";
 #endif
     int n = snprintf(from, sizeof from, "%s\t%lld\n", platform, (long long)time(nullptr));
-    writeFile(statePath(-1) + ".from", from, n);
+    // (Not next to the built-in engine's: that engine wouldn't keep the note up to date.)
+    if (g_engineDir.empty()) writeFile(statePath(-1) + ".from", from, n);
     int w = 0, h = 0;
     SDL_GetRendererOutputSize(P.ren, &w, &h);
     if (w <= 0 || h <= 0) return;
@@ -1313,6 +1322,11 @@ static void writeResumeInfo() {
 // A resume point made without quitting: when the Switch's Home button is pressed (or the system
 // takes the screen) and when the battery is nearly empty, so a dead battery or a closed app never
 // loses the session. Lumrift's Continue picks it up, on this device or another.
+// Riftplay that never got going (the friend didn't come) and was soon closed again: the game only
+// sat at its start, so the resume point from before is worth more than one of that.
+static bool g_riftAsked = false, g_riftPlayed = false;
+static bool keepOldResume() { return g_riftAsked && !g_riftPlayed && g_frame < 4 * 60 * 60 && exists(statePath(-1)); }
+
 static bool g_safetyReady = false;  // only once the game (and any resume point) is running
 static Uint32 g_safetyLast = 0;
 static void safetySave(const char* why) {
@@ -1320,6 +1334,7 @@ static void safetySave(const char* why) {
     if (!g_safetyReady || (g_safetyLast && SDL_GetTicks() - g_safetyLast < 20000)) return;
     g_safetyLast = SDL_GetTicks();
     saveSram();
+    if (keepOldResume()) return;
     bool ok = saveState(-1);
     if (ok) writeResumeInfo();
     logLine("safety resume point (%s): %s", why, ok ? "saved" : "failed");
@@ -2401,7 +2416,7 @@ static void applyOptions(const std::string& t) {
 // Which emulator build this is, for Riftplay: both players need the very same one. Comet's own
 // builds know their core's commit (the Switch from its build, a PC from the .source.txt the Store
 // puts next to the core); any other core gives its name and version.
-static std::string coreIdentity(const std::string& corePath) {
+static std::string coreBuild(const std::string& corePath) {
 #ifdef COMET_PC
     std::string p = SD(corePath.c_str());
     size_t dot = p.find_last_of('.');
@@ -2422,6 +2437,27 @@ static std::string coreIdentity(const std::string& corePath) {
 #endif
 #endif
     return std::string(COMET_CORE) + " " + (P.sys.library_version ? P.sys.library_version : "");
+}
+
+// 3D systems: their emulators turn the game's code into the processor's own and lean on its
+// decimals, and a Switch (ARM) and a PC (x86) don't do those exactly alike, so the two games drift
+// apart. They play between two of the same kind only (Lumrift asks the same before inviting: keep
+// its list, rift3D in main.cpp, the same as this one).
+static bool sameDeviceOnly() {
+    static const char* const CORES[] = {"pcsx_rearmed", "mupen64plus_next", "flycast", "ppsspp", "picodrive",
+                                        "yabause", "melonds", "tyrquake"};
+    for (const char* c : CORES)
+        if (!strcmp(COMET_CORE, c)) return true;
+    return false;
+}
+// The build, and for those systems the kind of device ("#switch" / "#pc").
+static std::string coreIdentity(const std::string& corePath) {
+#ifdef COMET_PC
+    const char* kind = "#pc";
+#else
+    const char* kind = "#switch";
+#endif
+    return coreBuild(corePath) + (sameDeviceOnly() ? kind : "");
 }
 
 // A fingerprint of the game's memory, to check both Riftplay games are still the same.
@@ -2458,6 +2494,7 @@ int main(int argc, char** argv) {
         else if (a == "--resume") resume = true;  // Lumrift's Continue: start from the resume point
         else if (a == "--riftplay" && i + 1 < argc) riftUrl = argv[++i];  // a game with a friend (riftplay.h)
         else if (a == "--riftplay-host") riftHost = true;
+        else if (a == "--saves-from" && i + 1 < argc) g_engineDir = SD(argv[++i]);
         else if (a == "--riftplay-name" && i + 1 < argc) riftName = argv[++i];
         else if ((a == "-L" || a == "--core") && i + 1 < argc) corePath = argv[++i];  // PC: the core file
         else if (game.empty()) game = a;
@@ -2509,7 +2546,13 @@ int main(int argc, char** argv) {
 #ifdef COMET_PC
     if (coreOk)
 #endif
+    {
         mkdirs(P.saveDir);
+        if (!g_engineDir.empty()) {
+            mkdirs(g_engineDir + "/saves/" + COMET_CORE);
+            mkdirs(g_engineDir + "/states/" + COMET_CORE);
+        }
+    }
     g_log = fopen((std::string(ROOT) + "/last-run.log").c_str(), "w");
     {
         u64 total = 0, used = 0;
@@ -2628,6 +2671,7 @@ int main(int argc, char** argv) {
 
         bool rift = false;
         if (!riftUrl.empty()) {
+            g_riftAsked = true;
             std::string rerr;
             rift = riftplay::start(riftUrl, riftHost, riftName, coreIdentity(corePath), rerr);
             if (!rift) toast("%s", rerr.c_str());
@@ -2721,7 +2765,7 @@ int main(int argc, char** argv) {
                         riftWaitScreen();
                         continue;
                     }
-                    g_netFrame = true;
+                    g_netFrame = g_riftPlayed = true;
                 }
             }
             g_frame++;
@@ -2806,7 +2850,7 @@ int main(int argc, char** argv) {
         phonepad::stop();
         saveSram();
         logLine("saving the resume state");
-        if (!g_netGuest && saveState(-1)) writeResumeInfo();  // so Lumrift can offer "continue where you left off", on any device
+        if (!g_netGuest && !keepOldResume() && saveState(-1)) writeResumeInfo();  // so Lumrift can offer "continue where you left off", on any device
         ra::shutdown();
         // Sound off first: if a core fails while closing, SDL's sound thread isn't left running.
         if (P.audio) {

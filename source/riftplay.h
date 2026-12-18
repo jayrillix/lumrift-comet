@@ -29,6 +29,7 @@ struct Pad {
 };
 
 // coreId: which emulator build this is ("<repo>@<commit>" for Comet's own builds): both players need the same.
+// Ending in "#switch" or "#pc": a 3D system, which also needs the same kind of device on both sides.
 bool start(const std::string& roomUrl, bool host, const std::string& friendName, const std::string& coreId, std::string& err);
 bool active();    // a Riftplay game (connecting, starting or playing)
 bool playing();   // in lockstep: frames run only with both players' buttons

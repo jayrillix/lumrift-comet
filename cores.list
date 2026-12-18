@@ -3,6 +3,7 @@
 # commit here changes. tools/update-core.sh <name> moves one to the newest commit.
 # name | GitHub repo | commit | folder with the libretro makefile | make args | cmake args  (# comment)
 fceumm | libretro/libretro-fceumm | fb919fb6fa881aaa6279b765d480220579e5c606 | .  # NES
+snes9x | libretro/snes9x | af870e0e46e02c64818d02db221040cc06d4aafc | libretro  # SNES (Riftplay; Lumrift's own engine plays it otherwise)
 genesis_plus_gx | libretro/Genesis-Plus-GX | 51348f65738b0c75f4b8b4488fbc67645e3769af | .  # Master System, Genesis, Game Gear, Sega CD
 picodrive | libretro/picodrive | 1890c2932234c9d30f4cd3851d02228baae8f09e | .  # 32X
 pcsx_rearmed | libretro/pcsx_rearmed | 739260736b4d6ab22921ffd2391762476199c434 | .  # PlayStation

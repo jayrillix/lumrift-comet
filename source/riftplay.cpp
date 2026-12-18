@@ -588,6 +588,12 @@ bool sameEmulator(const std::string& a, const std::string& b) {
     return true;
 }
 
+// 3D systems say what they run on ("#switch", "#pc"): those only stay in step on the same kind.
+bool sameDevice(const std::string& a, const std::string& b) {
+    size_t ka = a.rfind('#'), kb = b.rfind('#');
+    return ka == std::string::npos || kb == std::string::npos || a.compare(ka, std::string::npos, b, kb, std::string::npos) == 0;
+}
+
 void handle(const std::string& m, bool direct) {
     if (m.empty()) return;
     const uint8_t* p = (const uint8_t*)m.data();
@@ -602,7 +608,10 @@ void handle(const std::string& m, bool direct) {
         break;
     case 'V':
         g_theirCoreId = m.substr(1);
-        if (!sameEmulator(g_coreId, g_theirCoreId)) {
+        if (!sameDevice(g_coreId, g_theirCoreId)) {
+            g_roomOut.push_back("V" + g_coreId);  // so they see it too
+            endLocked("Riftplay: 3D systems play together on two Switches or two PCs, and " + g_friend + " is on the other kind. 2D systems work between both");
+        } else if (!sameEmulator(g_coreId, g_theirCoreId)) {
             g_roomOut.push_back("V" + g_coreId);  // so they see it too
             endLocked("Riftplay: you and " + g_friend + " have different versions of this emulator. Update Comet in the Store on both, then try again");
         } else {

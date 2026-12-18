@@ -34,6 +34,10 @@ No games, BIOS files or keys are included or downloaded.
 comet-<core>.nro "<game path>" [--return "<nro to load when you quit>"]
 ```
 
+`--saves-from <folder>` keeps the in-game save and the quit state in `<folder>/saves/<core>/` and
+`<folder>/states/<core>/` instead. Lumrift uses it for SNES in Riftplay, so the game shares its save
+with Lumrift's own engine.
+
 Without `--return`, quitting loads `sdmc:/switch/lumrift/lumrift.nro` if it exists.
 
 ## Emulators
@@ -41,6 +45,7 @@ Without `--return`, quitting loads `sdmc:/switch/lumrift/lumrift.nro` if it exis
 | Build | Systems | Core |
 |---|---|---|
 | `comet-fceumm` | NES / Famicom | [FCEUmm](https://github.com/libretro/libretro-fceumm) |
+| `comet-snes9x` | SNES / Super Famicom | [Snes9x](https://github.com/libretro/snes9x) |
 | `comet-genesis_plus_gx` | Master System, Genesis / Mega Drive, Game Gear, Sega CD | [Genesis Plus GX](https://github.com/libretro/Genesis-Plus-GX) |
 | `comet-picodrive` | 32X | [PicoDrive](https://github.com/libretro/picodrive) |
 | `comet-pcsx_rearmed` | PlayStation | [PCSX ReARMed](https://github.com/libretro/pcsx_rearmed) |
