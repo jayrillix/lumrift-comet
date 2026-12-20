@@ -254,6 +254,7 @@ static struct {
     bool hotkeys = true, swapAB = false;
     bool fast3d = true;   // 3D games go straight to the screen (see hwPresentDirect)
     bool fps = false;     // frame rate in the corner
+    bool timeMachine = true;  // a save point every ten minutes
 } G;
 
 static std::string gameIniPath();
@@ -270,6 +271,7 @@ static void loadGameSettings() {
         else if (!strcmp(k, "swap_ab")) G.swapAB = atoi(v) != 0;
         else if (!strcmp(k, "fast3d")) G.fast3d = atoi(v) != 0;
         else if (!strcmp(k, "fps")) G.fps = atoi(v) != 0;
+        else if (!strcmp(k, "timemachine")) G.timeMachine = atoi(v) != 0;
     }
     fclose(f);
 }
@@ -1221,6 +1223,7 @@ static bool envCb(unsigned cmd, void* data) {
 // --saves-from <folder>: a game that Lumrift's built-in engine usually plays (SNES), here for
 // Riftplay. Its in-game save and resume point stay where that engine keeps them, so there's only
 // ever one of each. Save states made in Comet's menu are still Comet's.
+static std::string g_gameExt;  // the real file type, also for zipped games
 static std::string g_engineDir;
 static std::string sramPath() {
     if (!g_engineDir.empty()) return g_engineDir + "/saves/" + COMET_CORE + "/" + P.gameBase + ".srm";
@@ -1238,8 +1241,8 @@ static std::string remapGamePath() { return std::string(ROOT) + "/games/" + COME
 static void saveGameSettings() {
     mkdirs(std::string(ROOT) + "/games/" + COMET_CORE);
     char buf[200];
-    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\nfast3d = %d\nfps = %d\n", G.screen,
-                     G.size, G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0, G.fast3d ? 1 : 0, G.fps ? 1 : 0);
+    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\nfast3d = %d\nfps = %d\ntimemachine = %d\n", G.screen,
+                     G.size, G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0, G.fast3d ? 1 : 0, G.fps ? 1 : 0, G.timeMachine ? 1 : 0);
     writeFile(gameIniPath(), buf, n);
 }
 
@@ -1295,6 +1298,19 @@ static bool saveState(int slot) {
 // Next to the resume point: where it was made ("<game>.auto.from": platform and time), for
 // Lumrift's Continue row ("From your PC"), and a small picture of the moment ("<game>.auto.bmp").
 static void drawGame();
+static SDL_Surface* snapshot() {  // a 320x180 picture of the game as it is, without any menu
+    int w = 0, h = 0;
+    SDL_GetRendererOutputSize(P.ren, &w, &h);
+    if (w <= 0 || h <= 0) return nullptr;
+    drawGame();
+    SDL_Surface* full = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+    SDL_Surface* small = SDL_CreateRGBSurfaceWithFormat(0, 320, 180, 32, SDL_PIXELFORMAT_ARGB8888);
+    bool ok = full && small && SDL_RenderReadPixels(P.ren, nullptr, SDL_PIXELFORMAT_ARGB8888, full->pixels, full->pitch) == 0 &&
+              SDL_BlitScaled(full, nullptr, small, nullptr) == 0;
+    if (full) SDL_FreeSurface(full);
+    if (!ok && small) { SDL_FreeSurface(small); small = nullptr; }
+    return small;
+}
 static void writeResumeInfo() {
     char from[96];
 #ifdef COMET_PC
@@ -1305,17 +1321,10 @@ static void writeResumeInfo() {
     int n = snprintf(from, sizeof from, "%s\t%lld\n", platform, (long long)time(nullptr));
     // (Not next to the built-in engine's: that engine wouldn't keep the note up to date.)
     if (g_engineDir.empty()) writeFile(statePath(-1) + ".from", from, n);
-    int w = 0, h = 0;
-    SDL_GetRendererOutputSize(P.ren, &w, &h);
-    if (w <= 0 || h <= 0) return;
-    drawGame();  // the game as it was, without the menu
-    SDL_Surface* full = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
-    SDL_Surface* small = SDL_CreateRGBSurfaceWithFormat(0, 320, 180, 32, SDL_PIXELFORMAT_ARGB8888);
-    if (full && small && SDL_RenderReadPixels(P.ren, nullptr, SDL_PIXELFORMAT_ARGB8888, full->pixels, full->pitch) == 0 &&
-        SDL_BlitScaled(full, nullptr, small, nullptr) == 0)
+    if (SDL_Surface* small = snapshot()) {
         SDL_SaveBMP(small, (statePath(-1) + ".bmp").c_str());
-    if (full) SDL_FreeSurface(full);
-    if (small) SDL_FreeSurface(small);
+        SDL_FreeSurface(small);
+    }
 }
 
 
@@ -1433,6 +1442,120 @@ struct Rewind {
         return retro_unserialize(raw.data(), n);
     }
 } RW;
+
+// --- time machine ----------------------------------------------------------------------------
+// A quiet save point every ten minutes of play, with a small picture, kept for the last dozen:
+//   sdmc:/config/lumrift-comet/timemachine/<core>/<game>/<unix time>.ltm  (and .bmp)
+// The emulator's state is copied between two frames; packing it and writing it to the SD card happen
+// on another thread, so the game doesn't hitch. If there's no memory to spare, that point is skipped.
+// An .ltm file is "LTM1", the state's size (8 bytes), then the state (zlib).
+struct TimePoint { long long at = 0; };
+static struct TimeMachine {
+    static const int KEEP = 12;
+    static const long long MAX_BYTES = 96ll << 20;  // per game: N64 and PSP states are big
+    struct Job { uint8_t* raw; size_t n; SDL_Surface* pic; std::string base, dir; };
+    SDL_Thread* th = nullptr;
+    SDL_atomic_t busy{};
+    Uint32 played = 0, last = 0;  // ms of play since the last point
+
+    static std::string dir() { return std::string(ROOT) + "/timemachine/" + COMET_CORE + "/" + P.gameBase; }
+    static Uint32 every() {
+        static const Uint32 ms = getenv("COMET_TM_SECONDS") ? (Uint32)atoi(getenv("COMET_TM_SECONDS")) * 1000 : 600000;
+        return ms;
+    }
+    static std::vector<TimePoint> list() {  // newest first
+        std::vector<TimePoint> v;
+        if (DIR* d = opendir(dir().c_str())) {
+            while (dirent* e = readdir(d)) {
+                std::string n = e->d_name;
+                if (n.size() > 4 && n.compare(n.size() - 4, 4, ".ltm") == 0 && atoll(n.c_str()) > 0) v.push_back({atoll(n.c_str())});
+            }
+            closedir(d);
+        }
+        std::sort(v.begin(), v.end(), [](const TimePoint& a, const TimePoint& b) { return a.at > b.at; });
+        return v;
+    }
+    static void prune() {
+        long long total = 0;
+        int i = 0;
+        for (auto& t : list()) {
+            std::string b = dir() + "/" + std::to_string(t.at);
+            struct stat st;
+            if (stat((b + ".ltm").c_str(), &st) == 0) total += st.st_size;
+            if (i++ >= KEEP || (total > MAX_BYTES && i > 2)) { remove((b + ".ltm").c_str()); remove((b + ".bmp").c_str()); }
+        }
+    }
+    static int work(void* arg) {
+        Job* j = (Job*)arg;
+        uLongf zn = compressBound(j->n);
+        uint8_t* z = (uint8_t*)malloc(zn + 12);
+        bool ok = false;
+        if (z && compress2(z + 12, &zn, j->raw, j->n, 1) == Z_OK) {
+            memcpy(z, "LTM1", 4);
+            uint64_t n = j->n;
+            memcpy(z + 4, &n, 8);
+            mkdirs(j->dir);
+            // Under another name until it's whole, so a Switch turned off halfway leaves no broken point.
+            std::string tmp = j->base + ".tmp", fin = j->base + ".ltm";
+            ok = writeFile(tmp, z, zn + 12) && rename(tmp.c_str(), fin.c_str()) == 0;
+            if (ok && j->pic) SDL_SaveBMP(j->pic, (j->base + ".bmp").c_str());
+            if (ok) prune(); else remove(tmp.c_str());
+        }
+        free(z);
+        free(j->raw);
+        if (j->pic) SDL_FreeSurface(j->pic);
+        delete j;
+        SDL_AtomicSet(&TM_busy(), 0);
+        return ok;
+    }
+    static SDL_atomic_t& TM_busy();
+    void wait() { if (th) { SDL_WaitThread(th, nullptr); th = nullptr; } }
+
+    bool capture() {
+        if (SDL_AtomicGet(&busy)) return false;
+        wait();
+        size_t n = retro_serialize_size();
+        uint8_t* raw = n ? (uint8_t*)malloc(n) : nullptr;
+        if (!raw) return false;
+        coreContext();
+        bool ok = retro_serialize(raw, n);
+        menuContext();
+        if (!ok) { free(raw); return false; }
+        Job* j = new Job{raw, n, snapshot(), "", dir()};
+        long long now = (long long)time(nullptr);
+        while (exists(j->dir + "/" + std::to_string(now) + ".ltm")) now++;
+        j->base = j->dir + "/" + std::to_string(now);
+        SDL_AtomicSet(&busy, 1);
+        th = SDL_CreateThread(work, "timemachine", j);
+        if (!th) work(j);  // no thread to be had: do it here
+        return true;
+    }
+    // Called once a frame while the game runs.
+    void tick() {
+        Uint32 now = SDL_GetTicks(), dt = last ? now - last : 0;
+        last = now;
+        played += std::min<Uint32>(dt, 100);  // time in menus or asleep isn't play
+        if (played < every()) return;
+        if (SDL_AtomicGet(&busy)) return;
+        played = 0;
+        if (!capture()) logLine("time machine: no room for a save point, skipped");
+    }
+    static bool load(long long at, std::string& err) {
+        std::vector<uint8_t> z;
+        uint64_t n = 0;
+        if (!readFile(dir() + "/" + std::to_string(at) + ".ltm", z) || z.size() < 12 || memcmp(z.data(), "LTM1", 4)) { err = "That save point couldn't be read"; return false; }
+        memcpy(&n, z.data() + 4, 8);
+        if (!n || n > (256u << 20) || !stateBuffer((size_t)n)) { err = "Not enough memory to go back"; return false; }
+        uLongf out = (uLongf)n;
+        if (uncompress(g_stateBuf.data(), &out, z.data() + 12, z.size() - 12) != Z_OK || out != n) { err = "That save point is damaged"; return false; }
+        coreContext();
+        bool ok = retro_unserialize(g_stateBuf.data(), (size_t)n);
+        menuContext();
+        if (!ok) err = "That save point is from another version of the emulator";
+        return ok;
+    }
+} TMACHINE;
+SDL_atomic_t& TimeMachine::TM_busy() { return TMACHINE.busy; }
 
 // --- cheats ----------------------------------------------------------------------------------
 // libretro cheat files (.cht): Lumrift downloads them for each game from libretro's database
@@ -1578,6 +1701,7 @@ static void drawToast() {
 // --- frame rate ------------------------------------------------------------------------------
 // Frames shown in the last second ("Frame rate" in the pause menu).
 static int g_fpsShown = 0;
+static float g_fpsAverage = 0;  // over the last minute or so, for problem reports
 static void countFrame() {
     static Uint32 start = 0;
     static int n = 0;
@@ -1586,6 +1710,7 @@ static void countFrame() {
     n++;
     if (now - start >= 1000) {
         g_fpsShown = (int)(n * 1000.0 / (now - start) + 0.5);
+        if (now - start < 3000) g_fpsAverage = g_fpsAverage > 0 ? g_fpsAverage * 0.97f + g_fpsShown * 0.03f : (float)g_fpsShown;
         n = 0;
         start = now;
     }
@@ -2159,13 +2284,158 @@ static void controlsMenu() {
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
 }
 
+static std::string agoText(long long at) {
+    long long s = std::max(0ll, (long long)time(nullptr) - at);
+    if (s < 90) return "A moment ago";
+    if (s < 5400) return std::to_string((s + 30) / 60) + " minutes ago";
+    if (s < 12 * 3600) { long long h = (s + 1800) / 3600; return h == 1 ? "An hour ago" : std::to_string(h) + " hours ago"; }
+    char b[48];
+    time_t t = (time_t)at;
+    strftime(b, sizeof b, "%b %d, %H:%M", localtime(&t));
+    return b;
+}
+
+// The timeline: save points as pictures, oldest on the left. True when the game went back.
+static bool timeMachineMenu() {
+    TMACHINE.wait();
+    std::vector<TimePoint> v = TimeMachine::list();
+    std::reverse(v.begin(), v.end());
+    std::vector<SDL_Texture*> pics(v.size(), nullptr);
+    for (size_t i = 0; i < v.size(); i++)
+        if (SDL_Surface* s = SDL_LoadBMP((TimeMachine::dir() + "/" + std::to_string(v[i].at) + ".bmp").c_str())) {
+            pics[i] = SDL_CreateTextureFromSurface(P.ren, s);
+            SDL_FreeSurface(s);
+        }
+    const int n = (int)v.size();
+    int sel = n - 1;
+    float shown = (float)sel;  // the strip slides to the chosen picture
+    bool went = false, open = true;
+    while (open && appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        if (down & HidNpadButton_B) break;
+        if (n && (down & HidNpadButton_AnyLeft)) sel = std::max(0, sel - 1);
+        if (n && (down & HidNpadButton_AnyRight)) sel = std::min(n - 1, sel + 1);
+        if (down & HidNpadButton_Y) { G.timeMachine = !G.timeMachine; saveGameSettings(); }
+        if (n && (down & HidNpadButton_A)) {
+            // Keep where the player is now too, so going back can be undone from this same screen.
+            long long at = v[sel].at;
+            std::string err;
+            bool kept = TMACHINE.capture();
+            TMACHINE.wait();
+            if (exists(TimeMachine::dir() + "/" + std::to_string(at) + ".ltm") && TimeMachine::load(at, err)) {
+                toast(kept ? "Went back. Where you were is in Time machine too" : "Went back");
+                RW.reset();
+                ra::reset();
+                TMACHINE.played = 0;
+                went = true;
+            } else {
+                toast("%s", err.empty() ? "That save point is gone" : err.c_str());
+            }
+            open = false;
+        }
+        shown += ((float)sel - shown) * 0.25f;
+        drawGame();
+        fill(0, 0, W, H, {8, 4, 20, 150});
+        const int px = 60, pw = W - 120, ph = 520, py = (H - ph) / 2 - 20;
+        drawPanel(px, py, pw, ph);
+        text(P.bigFont, "Time machine", px + 44, py + 28, C_TEXT);
+        textRight(P.font, G.timeMachine ? "On" : "Off for this game", px + pw - 44, py + 38, C_DIM);
+        if (!n) {
+            text(P.font, G.timeMachine ? "Nothing here yet. Lumrift keeps a save point every 10 minutes you play." : "Turn it on to keep a save point every 10 minutes you play.",
+                 W / 2, py + 240, C_DIM, true);
+        } else {
+            SDL_Rect clip{px, py + 90, pw, 340};
+            SDL_RenderSetClipRect(P.ren, &clip);
+            for (int pass = 0; pass < 2; pass++)  // the chosen one last, on top
+                for (int i = 0; i < n; i++) {
+                    if ((i == sel) != (pass == 1)) continue;
+                    float off = (float)i - shown, k = std::max(0.f, 1.f - std::min(1.f, fabsf(off)));
+                    int w = (int)(300 + 148 * k), h = w * 9 / 16, x = (int)(W / 2 + off * 340 + (off > 0 ? 1 : -1) * std::min(1.f, fabsf(off)) * 60) - w / 2, y = py + 245 - h / 2;
+                    if (x > px + pw || x + w < px) continue;
+                    if (i == sel) fill(x - 5, y - 5, w + 10, h + 10, C_ACCENT);
+                    fill(x, y, w, h, {20, 12, 34, 255});
+                    SDL_Rect r{x, y, w, h};
+                    if (pics[i]) {
+                        SDL_SetTextureColorMod(pics[i], (Uint8)(120 + 135 * k), (Uint8)(120 + 135 * k), (Uint8)(120 + 135 * k));
+                        SDL_RenderCopy(P.ren, pics[i], nullptr, &r);
+                    } else text(P.font, "No picture", x + w / 2, y + h / 2 - 16, C_DIM, true);
+                }
+            SDL_RenderSetClipRect(P.ren, nullptr);
+            text(P.font, agoText(v[sel].at), W / 2, py + 392, C_TEXT, true);
+            const int tw = std::min(pw - 160, n * 60);  // the line underneath
+            fill(W / 2 - tw / 2, py + 462, tw, 2, C_DIM);
+            for (int i = 0; i < n; i++) {
+                int x = n > 1 ? W / 2 - tw / 2 + tw * i / (n - 1) : W / 2;
+                int d = i == sel ? 16 : 8;
+                fill(x - d / 2, py + 463 - d / 2, d, d, i == sel ? C_ACCENT : C_DIM);
+            }
+        }
+        text(P.font, std::string(n ? "A  Go back to here       " : "") + (G.timeMachine ? "Y  Turn off" : "Y  Turn on") + "       B  Back", W / 2, py + ph + 18, C_TEXT, true);
+        SDL_RenderPresent(P.ren);
+    }
+    for (SDL_Texture* t : pics) if (t) SDL_DestroyTexture(t);
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
+    return went;
+}
+
+// Report a problem: what's wrong, for things that aren't crashes. Nothing is sent from here: a file
+// goes in sdmc:/config/lumrift-comet/problems/ and Lumrift sends it when the player is back there.
+static bool reportMenu() {
+    static const char* KINDS[][2] = {{"sound", "Sound crackles or is missing"}, {"slow", "Slow or stuttering"}, {"picture", "Wrong or missing graphics"},
+                                     {"stuck", "Frozen or stuck"}, {"controls", "Buttons don't do what they should"}, {"saves", "Saves don't work"}, {"other", "Something else"}};
+    const int n = (int)(sizeof KINDS / sizeof KINDS[0]), rowH = 48;
+    int sel = 0;
+    bool sent = false;
+    while (appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        if (down & HidNpadButton_B) break;
+        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
+        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        if (down & HidNpadButton_A) {
+            std::vector<uint8_t> log;
+            readFile(std::string(ROOT) + "/last-run.log", log);
+            size_t from = log.size() > 30000 ? log.size() - 30000 : 0;
+            char head[700];
+            int hn = snprintf(head, sizeof head, "problem\t%s\ngame\t%s%s\ncore\t%s\ncoreVersion\t%s\ncomet\t%s\nfps\t%.1f of %.1f\nminutes\t%u\nsettings\tscreen %d, size %d, hotkeys %d, fast3d %d, riftplay %d\n\n",
+                              KINDS[sel][0], P.gameBase.substr(0, 150).c_str(), g_gameExt.empty() ? "" : ("." + g_gameExt.substr(0, 10)).c_str(), COMET_CORE,
+                              P.sys.library_version ? std::string(P.sys.library_version).substr(0, 40).c_str() : "", COMET_VERSION, g_fpsAverage, P.av.timing.fps,
+                              (unsigned)(g_frame / 3600), G.screen, G.size, G.hotkeys ? 1 : 0, G.fast3d ? 1 : 0, riftplay::playing() ? 1 : 0);
+            std::string all(head, std::min<size_t>(hn > 0 ? hn : 0, sizeof head - 1));
+            all.append((const char*)log.data() + from, log.size() - from);
+            std::string dir = std::string(ROOT) + "/problems";
+            mkdirs(dir);
+            sent = writeFile(dir + "/" + std::to_string((long long)time(nullptr)) + ".txt", all.data(), all.size());
+            toast(sent ? "Thanks! It's sent when you're back in Lumrift" : "Couldn't save the report");
+            break;
+        }
+        drawGame();
+        fill(0, 0, W, H, {8, 4, 20, 110});
+        const int px = 150, pw = 980, ph = 216 + n * rowH, py = (H - ph) / 2 - 20;
+        drawPanel(px, py, pw, ph);
+        text(P.bigFont, "Report a problem", px + 44, py + 28, C_TEXT);
+        text(P.font, "What's wrong with this game?", px + 46, py + 82, C_DIM);
+        for (int i = 0; i < n; i++) {
+            int y = py + 126 + i * rowH;
+            if (i == sel) fill(px + 30, y - 5, pw - 60, rowH - 6, C_HILITE);
+            text(P.font, KINDS[i][1], px + 48, y, C_TEXT);
+        }
+        text(P.font, "Sends the game's name, your choice and Comet's log. Not your name or account.", W / 2, py + ph - 70, C_DIM, true);
+        text(P.font, "A  Send       B  Back", W / 2, py + ph + 18, C_TEXT, true);
+        SDL_RenderPresent(P.ren);
+    }
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
+    return sent;
+}
+
 static MenuResult pauseMenu() {
     if (P.audio) SDL_PauseAudioDevice(P.audio, 1);
     static int slot = 0;
     int sel = 0;
     MenuResult result = MENU_RESUME;
     bool open = true;
-    enum { M_RESUME, M_SAVE, M_LOAD, M_SLOT, M_HOTKEYS, M_SCREEN, M_SIZE, M_FAST3D, M_FPS, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_RESET, M_QUIT, M_COUNT };
+    enum { M_RESUME, M_SAVE, M_LOAD, M_TIME, M_HOTKEYS, M_SCREEN, M_SIZE, M_FAST3D, M_FPS, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_REPORT, M_RESET, M_QUIT, M_COUNT };
     // The rows shown. Picture to phone is gone (it wasn't dependable); its row stays out.
     std::vector<int> items;
     for (int i = 0; i < M_COUNT; i++)
@@ -2186,7 +2456,7 @@ static MenuResult pauseMenu() {
         bool changed = false;
         if (dir) {
             switch (cur) {
-                case M_SLOT: slot = (slot + 10 + dir) % 10; break;
+                case M_SAVE: case M_LOAD: if (!a) slot = (slot + 10 + dir) % 10; break;  // Left and Right pick the slot
                 case M_HOTKEYS: G.hotkeys = !G.hotkeys; changed = true; break;
                 case M_SCREEN: G.screen = (G.screen + SCREEN_COUNT + dir) % SCREEN_COUNT; changed = true; break;
                 case M_SIZE: G.size = (G.size + SIZE_COUNT + dir) % SIZE_COUNT; changed = true; break;
@@ -2214,6 +2484,13 @@ static MenuResult pauseMenu() {
                     ra::reset();
                     open = false;
                     break;
+                case M_TIME:
+                    if (riftplay::playing()) {  // the two games would no longer match
+                        toast("Time machine is off while you play with a friend");
+                        open = false;
+                    } else if (timeMachineMenu()) open = false;
+                    break;
+                case M_REPORT: if (reportMenu()) open = false; break;
                 case M_CHEATS: cheatMenu(); break;
                 case M_CONTROLS: controlsMenu(); break;
                 case M_PICTURE:
@@ -2241,7 +2518,7 @@ static MenuResult pauseMenu() {
 
         drawGame();
         fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, rowH = 40;
+        const int px = 150, pw = 980, rowH = nItems > 14 ? 37 : 40;
         int ph = 128 + nItems * rowH + 10;
         int py = std::max(4, (H - ph) / 2 - 16);
         drawPanel(px, py, pw, ph);
@@ -2250,7 +2527,8 @@ static MenuResult pauseMenu() {
         int on = 0;
         for (auto& c : CHEATS) on += c.on;
         std::string vals[M_COUNT];
-        vals[M_SLOT] = std::to_string(slot);
+        vals[M_SAVE] = vals[M_LOAD] = "<  Slot " + std::to_string(slot) + "  >";
+        vals[M_TIME] = G.timeMachine ? "" : "Off";
         vals[M_HOTKEYS] = G.hotkeys ? "On" : "Off";
         vals[M_SCREEN] = SCREEN_NAMES[G.screen];
         vals[M_SIZE] = SIZE_NAMES[G.size];
@@ -2259,8 +2537,8 @@ static MenuResult pauseMenu() {
         vals[M_CHEATS] = CHEATS.empty() ? "None" : on ? std::to_string(on) + " on" : std::to_string(CHEATS.size());
         vals[M_CONTROLS] = RM.game ? "This game's layout" : RM.custom ? "Custom" : G.swapAB ? "A and B swapped" : "Default";
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
-        const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "State slot", TXT_REWIND,
-                                       "Screen", "Size", "3D output", "Frame rate", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Reset game", "Quit to Lumrift"};
+        const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "Time machine", TXT_REWIND,
+                                       "Screen", "Size", "3D output", "Frame rate", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Report a problem", "Reset game", "Quit to Lumrift"};
         for (int r = 0; r < nItems; r++) {
             int i = items[r], y = py + 114 + r * rowH;
             if (r == sel) fill(px + 30, y - 4, pw - 60, rowH - 3, C_HILITE);
@@ -2351,7 +2629,6 @@ static bool openFonts() {
     return P.font && P.bigFont;
 }
 
-static std::string g_gameExt;  // the real file type, also for zipped games
 
 static std::string loadGame(const std::string& path) {
     retro_game_info gi{};
@@ -2808,6 +3085,8 @@ int main(int argc, char** argv) {
             if (g_frame == 3) stateBuffer(retro_serialize_size());  // while there's memory to spare
             if (!resumePending && g_frame >= 3) g_safetyReady = true;
             batteryCheck();
+            if (g_safetyReady && G.timeMachine && !rewinding && !g_netFrame && !g_netGuest) TMACHINE.tick();
+            else TMACHINE.last = 0;
 #ifndef COMET_PC
             bool focused = appletGetFocusState() == AppletFocusState_InFocus;
             if (wasFocused && !focused) safetySave("home");
@@ -2841,6 +3120,7 @@ int main(int argc, char** argv) {
             }
         }
         logLine("quitting");
+        TMACHINE.wait();
         riftplay::stop();  // tells the friend
         g_safetyReady = false;
 #ifndef COMET_PC
