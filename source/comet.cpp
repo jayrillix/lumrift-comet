@@ -2421,7 +2421,8 @@ static bool reportMenu() {
             if (i == sel) fill(px + 30, y - 5, pw - 60, rowH - 6, C_HILITE);
             text(P.font, KINDS[i][1], px + 48, y, C_TEXT);
         }
-        text(P.font, "Sends the game's name, your choice and Comet's log. Not your name or account.", W / 2, py + ph - 70, C_DIM, true);
+        text(P.font, "Sends the game's name, your choice and Comet's log.", W / 2, py + ph - 84, C_DIM, true);
+        text(P.font, "Not your name or your account.", W / 2, py + ph - 48, C_DIM, true);
         text(P.font, "A  Send       B  Back", W / 2, py + ph + 18, C_TEXT, true);
         SDL_RenderPresent(P.ren);
     }
