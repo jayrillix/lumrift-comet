@@ -1517,10 +1517,11 @@ static struct TimeMachine {
         size_t n = retro_serialize_size();
         {   // The state, its packed copy and room to spare: opened from the Album, the Switch gives Comet
             // little memory, and an emulator that can't get its own memory later would crash the game.
-            u64 total = 0, used = 0;
-            svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
-            svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
-            if (total && (used >= total || total - used < (u64)n * 3 + (64ull << 20))) return false;
+            // (The system's memory count can't tell: homebrew gets all its memory up front, so it always
+            // looks full. Asking for the room, then giving it straight back, can.)
+            void* room = malloc(n * 3 + (64u << 20));
+            if (!room) return false;
+            free(room);
         }
         uint8_t* raw = n ? (uint8_t*)malloc(n) : nullptr;
         if (!raw) return false;
