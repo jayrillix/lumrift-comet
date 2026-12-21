@@ -1515,6 +1515,13 @@ static struct TimeMachine {
         if (SDL_AtomicGet(&busy)) return false;
         wait();
         size_t n = retro_serialize_size();
+        {   // The state, its packed copy and room to spare: opened from the Album, the Switch gives Comet
+            // little memory, and an emulator that can't get its own memory later would crash the game.
+            u64 total = 0, used = 0;
+            svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+            svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+            if (total && (used >= total || total - used < (u64)n * 3 + (64ull << 20))) return false;
+        }
         uint8_t* raw = n ? (uint8_t*)malloc(n) : nullptr;
         if (!raw) return false;
         coreContext();
@@ -1540,10 +1547,11 @@ static struct TimeMachine {
         played = 0;
         if (!capture()) logLine("time machine: no room for a save point, skipped");
     }
-    static bool load(long long at, std::string& err) {
-        std::vector<uint8_t> z;
+    // Read first, then load: keeping where the player is (which may prune the oldest point) comes between.
+    static bool read(long long at, std::vector<uint8_t>& z) { return readFile(dir() + "/" + std::to_string(at) + ".ltm", z); }
+    static bool load(const std::vector<uint8_t>& z, std::string& err) {
         uint64_t n = 0;
-        if (!readFile(dir() + "/" + std::to_string(at) + ".ltm", z) || z.size() < 12 || memcmp(z.data(), "LTM1", 4)) { err = "That save point couldn't be read"; return false; }
+        if (z.size() < 12 || memcmp(z.data(), "LTM1", 4)) { err = "That save point couldn't be read"; return false; }
         memcpy(&n, z.data() + 4, 8);
         if (!n || n > (256u << 20) || !stateBuffer((size_t)n)) { err = "Not enough memory to go back"; return false; }
         uLongf out = (uLongf)n;
@@ -2319,11 +2327,11 @@ static bool timeMachineMenu() {
         if (down & HidNpadButton_Y) { G.timeMachine = !G.timeMachine; saveGameSettings(); }
         if (n && (down & HidNpadButton_A)) {
             // Keep where the player is now too, so going back can be undone from this same screen.
-            long long at = v[sel].at;
+            std::vector<uint8_t> z;
             std::string err;
-            bool kept = TMACHINE.capture();
+            bool have = TimeMachine::read(v[sel].at, z), kept = have && TMACHINE.capture();
             TMACHINE.wait();
-            if (exists(TimeMachine::dir() + "/" + std::to_string(at) + ".ltm") && TimeMachine::load(at, err)) {
+            if (have && TimeMachine::load(z, err)) {
                 toast(kept ? "Went back. Where you were is in Time machine too" : "Went back");
                 RW.reset();
                 ra::reset();
