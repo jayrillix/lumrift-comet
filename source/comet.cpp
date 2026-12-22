@@ -1877,7 +1877,10 @@ static std::string tvNowPath() {  // written by Lumrift
     return "sdmc:/config/lumrift/tv-now.txt";
 #endif
 }
-static std::string tvResultPath() { return std::string(ROOT) + "/tv-result.txt"; }
+// Lumrift looks for this name inside the program to tell whether a Comet knows Retro TV, so it has
+// to be there in one piece (volatile: the compiler can't fold it into the code around it).
+static const char* const volatile TV_FILE = "/tv-result.txt";
+static std::string tvResultPath() { return std::string(ROOT) + TV_FILE; }
 static const Uint32 TV_TUNE_MS = 2500;  // static while the game runs fast past its logos
 static struct {
     bool on = false;       // a Retro TV channel
