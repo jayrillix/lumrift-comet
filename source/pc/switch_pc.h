@@ -52,6 +52,13 @@ inline bool padIsConnected(const PadState* p) { return p->connected; }
 // Controllers on a PC: rumble, names in player order, and moving one to another player.
 void pcRumble(int player, uint16_t strong, uint16_t weak);
 std::vector<std::string> pcPadNames();
+
+// Light guns on a PC. The mouse, in Comet's 1280x720 layout: where it is, its buttons (bit 0 left,
+// 1 right, 2 middle), and whether it moved or clicked since the last call.
+bool pcMouse(int& x, int& y, uint32_t& buttons);
+// Player 1's controller gyro (PlayStation, Switch Pro...), radians per second (pitch, yaw, roll).
+// False when it has none.
+bool pcGyro(float out[3]);
 int pcPadPressedSouth();  // the player whose controller's bottom button was just pressed, or -1
 void pcMovePad(int from, int to);
 

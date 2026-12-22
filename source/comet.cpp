@@ -133,14 +133,16 @@ static bool unzipFirst(const std::vector<uint8_t>& zip, std::vector<uint8_t>& ou
     if (le16(p + 6) & 8) {  // sizes are in the central directory
         for (size_t i = zip.size() - 22; i > 0; i--)
             if (le32(&zip[i]) == 0x06054b50) {
-                const uint8_t* cd = &zip[le32(&zip[i + 16])];
+                const size_t at = le32(&zip[i + 16]);
+                if (at + 46 > zip.size()) return false;  // damaged
+                const uint8_t* cd = &zip[at];
                 csize = le32(cd + 20);
                 usize = le32(cd + 24);
                 break;
             }
     }
     size_t off = 30 + nl + xl;
-    if (off + csize > zip.size()) return false;
+    if (off + csize > zip.size() || (method == 0 && usize > csize) || usize > (512u << 20)) return false;
     name.assign((const char*)p + 30, nl);
     out.resize(usize);
     if (method == 0) {
@@ -196,6 +198,22 @@ static struct {
     Uint32 toastUntil = 0;
 } P;
 
+// --- light guns ------------------------------------------------------------------------------
+// The NES Zapper, Super Scope, Menacer, GunCon... when the core offers one, "Light gun" in the
+// pause menu plugs it in. Aim: the Joy-Con or Pro Controller's motion (Switch; on a PC a
+// controller with a gyro), nudged by the right stick, or the mouse (PC). ZR / left click shoots,
+// ZL / right click shoots off-screen (reload), R / middle click recentres.
+static struct {
+    unsigned device = 0;   // the core's light-gun type (0: it has none)
+    unsigned port = 0;     // the port it plugs into
+    std::string name;      // "Zapper"
+    float yaw = 0, pitch = 0;  // degrees from where it was centred
+    float x = 0, y = 0;    // aim on the game's picture, -1..1
+    bool trigger = false, reload = false;
+    bool motion = false;   // the controller's motion is being read
+    Uint32 last = 0;
+} GUN;
+
 static void toast(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -207,10 +225,12 @@ static void toast(const char* fmt, ...) {
 // What happened on the last run, step by step, so a crash can be traced:
 // sdmc:/config/lumrift-comet/last-run.log (rewritten every launch, flushed after each line).
 static FILE* g_log = nullptr;
-static int g_logLines = 0;
+static int g_logLines = 0, g_coreLines = 0;
 
+// Comet's own lines. They have a limit of their own, far above what a session writes: Lumrift takes
+// a log without "quitting" and "closed" for a crash, however much the core had to say before them.
 static void logLine(const char* fmt, ...) {
-    if (!g_log || g_logLines > 3000) return;
+    if (!g_log || g_logLines > 20000) return;
     va_list ap;
     va_start(ap, fmt);
     vfprintf(g_log, fmt, ap);
@@ -223,7 +243,7 @@ static void logLine(const char* fmt, ...) {
 }
 
 static void logCb(enum retro_log_level level, const char* fmt, ...) {
-    if (!g_log || g_logLines > 3000) return;
+    if (!g_log || g_coreLines > 3000) return;
     static const char* L[] = {"debug", "info", "warn", "error"};
     fprintf(g_log, "[core %s] ", L[std::min((int)level, 3)]);
     va_list ap;
@@ -234,7 +254,7 @@ static void logCb(enum retro_log_level level, const char* fmt, ...) {
     if (!n || fmt[n - 1] != '\n') fputc('\n', g_log);
     fflush(g_log);
     fsync(fileno(g_log));
-    g_logLines++;
+    g_coreLines++;
 }
 
 // --- per-game settings -----------------------------------------------------------------------
@@ -254,6 +274,7 @@ static struct {
     bool hotkeys = true, swapAB = false;
     bool fast3d = true;   // 3D games go straight to the screen (see hwPresentDirect)
     bool fps = false;     // frame rate in the corner
+    bool gun = false;     // light gun (when the core has one)
     bool timeMachine = true;  // a save point every ten minutes
 } G;
 
@@ -271,6 +292,7 @@ static void loadGameSettings() {
         else if (!strcmp(k, "swap_ab")) G.swapAB = atoi(v) != 0;
         else if (!strcmp(k, "fast3d")) G.fast3d = atoi(v) != 0;
         else if (!strcmp(k, "fps")) G.fps = atoi(v) != 0;
+        else if (!strcmp(k, "light_gun")) G.gun = atoi(v) != 0;
         else if (!strcmp(k, "timemachine")) G.timeMachine = atoi(v) != 0;
     }
     fclose(f);
@@ -1012,6 +1034,33 @@ static riftplay::Pad padOf(unsigned port) {
 
 static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsigned id) {
     if (port > 3) return 0;
+    if (G.gun && GUN.device && port == GUN.port) {
+        unsigned dev = device & RETRO_DEVICE_MASK;
+        const bool off = GUN.reload || GUN.x < -1 || GUN.x > 1 || GUN.y < -1 || GUN.y > 1;
+        const int16_t sx = (int16_t)std::clamp(GUN.x * 32767.f, -32767.f, 32767.f), sy = (int16_t)std::clamp(GUN.y * 32767.f, -32767.f, 32767.f);
+        if (dev == RETRO_DEVICE_LIGHTGUN) {
+            switch (id) {
+                case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_X: return off ? -32768 : sx;
+                case RETRO_DEVICE_ID_LIGHTGUN_SCREEN_Y: return off ? -32768 : sy;
+                case RETRO_DEVICE_ID_LIGHTGUN_IS_OFFSCREEN: return off ? 1 : 0;
+                case RETRO_DEVICE_ID_LIGHTGUN_TRIGGER: return GUN.trigger || GUN.reload ? 1 : 0;
+                case RETRO_DEVICE_ID_LIGHTGUN_RELOAD: return GUN.reload ? 1 : 0;
+                case RETRO_DEVICE_ID_LIGHTGUN_AUX_A: return P.held[0] & HidNpadButton_A ? 1 : 0;
+                case RETRO_DEVICE_ID_LIGHTGUN_AUX_B: return P.held[0] & HidNpadButton_B ? 1 : 0;
+                case RETRO_DEVICE_ID_LIGHTGUN_START: return P.held[0] & HidNpadButton_Plus ? 1 : 0;
+                case RETRO_DEVICE_ID_LIGHTGUN_SELECT: return P.held[0] & HidNpadButton_Minus ? 1 : 0;
+                default: return 0;
+            }
+        }
+        if (dev == RETRO_DEVICE_POINTER) {
+            if (id == RETRO_DEVICE_ID_POINTER_X) return sx;
+            if (id == RETRO_DEVICE_ID_POINTER_Y) return sy;
+            if (id == RETRO_DEVICE_ID_POINTER_PRESSED) return GUN.trigger ? 1 : 0;
+            if (id == RETRO_DEVICE_ID_POINTER_IS_OFFSCREEN) return off ? 1 : 0;
+            return 0;
+        }
+        if (port != 0) return 0;  // the gun's own port has no pad
+    }
     riftplay::Pad p;
     if (g_netFrame) {
         if (port < 2) p = g_net[port];
@@ -1139,6 +1188,26 @@ static bool envCb(unsigned cmd, void* data) {
             // Prefer a pad with sticks when the core offers one (PlayStation: DualShock), so
             // games that use the sticks get them.
             const retro_controller_info* info = (const retro_controller_info*)data;
+            // A light gun? Port 2 first: that's where the Zapper (Duck Hunt), Super Scope and
+            // Menacer plug in; the first port only when the core offers one nowhere else.
+            for (unsigned port : {1u, 0u, 2u, 3u}) {
+                unsigned nports = 0;
+                while (info && nports < 4 && info[nports].types) nports++;
+                if (port >= nports || GUN.device) continue;
+                for (unsigned t = 0; t < info[port].num_types; t++) {
+                    const retro_controller_description& d = info[port].types[t];
+                    std::string n = d.desc ? d.desc : "";
+                    bool gun = (d.id & RETRO_DEVICE_MASK) == RETRO_DEVICE_LIGHTGUN;
+                    for (const char* w : {"Zapper", "Scope", "Menacer", "Justifier", "GunCon", "Light Gun", "Lightgun", "Light Phaser"})
+                        if (n.find(w) != std::string::npos) gun = true;
+                    if (gun) {
+                        GUN.device = d.id;
+                        GUN.port = port;
+                        GUN.name = n.empty() ? "Light gun" : n;
+                        break;
+                    }
+                }
+            }
             for (unsigned port = 0; info && info[port].types && port < 4; port++)
                 for (unsigned t = 0; t < info[port].num_types; t++) {
                     const retro_controller_description& d = info[port].types[t];
@@ -1241,8 +1310,8 @@ static std::string remapGamePath() { return std::string(ROOT) + "/games/" + COME
 static void saveGameSettings() {
     mkdirs(std::string(ROOT) + "/games/" + COMET_CORE);
     char buf[200];
-    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\nfast3d = %d\nfps = %d\ntimemachine = %d\n", G.screen,
-                     G.size, G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0, G.fast3d ? 1 : 0, G.fps ? 1 : 0, G.timeMachine ? 1 : 0);
+    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\nfast3d = %d\nfps = %d\ntimemachine = %d\nlight_gun = %d\n", G.screen,
+                     G.size, G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0, G.fast3d ? 1 : 0, G.fps ? 1 : 0, G.timeMachine ? 1 : 0, G.gun ? 1 : 0);
     writeFile(gameIniPath(), buf, n);
 }
 
@@ -1338,8 +1407,9 @@ static bool keepOldResume() { return g_riftAsked && !g_riftPlayed && g_frame < 4
 
 static bool g_safetyReady = false;  // only once the game (and any resume point) is running
 static Uint32 g_safetyLast = 0;
+static bool tvWatching();
 static void safetySave(const char* why) {
-    if (g_netGuest) return;
+    if (g_netGuest || tvWatching()) return;  // Retro TV: nothing is saved while watching
     if (!g_safetyReady || (g_safetyLast && SDL_GetTicks() - g_safetyLast < 20000)) return;
     g_safetyLast = SDL_GetTicks();
     saveSram();
@@ -1707,10 +1777,240 @@ static void drawToast() {
     text(P.font, P.toast, W / 2, H - 82, {255, 255, 255, 255}, true);
 }
 
+// --- light guns: aiming ---------------------------------------------------------------------
+static bool tvWatching();
+static bool gunOn() { return G.gun && GUN.device && !tvWatching(); }
+
+#ifndef COMET_PC
+// Player 1's motion sensor: handheld, Pro Controller, or the right Joy-Con of a pair.
+static HidSixAxisSensorHandle g_six[2];
+static int g_sixN = 0;
+static u32 g_sixStyle = 0;
+static bool readGyro(float& pitch, float& yaw) {  // revolutions per second
+    u32 style = padGetStyleSet(&P.pads[0]);
+    if (style != g_sixStyle) {
+        for (int i = 0; i < g_sixN; i++) hidStopSixAxisSensor(g_six[i]);
+        g_sixStyle = style;
+        g_sixN = 0;
+        if (style & HidNpadStyleTag_NpadHandheld) {
+            if (R_SUCCEEDED(hidGetSixAxisSensorHandles(&g_six[0], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld))) g_sixN = 1;
+        } else if (style & HidNpadStyleTag_NpadFullKey) {
+            if (R_SUCCEEDED(hidGetSixAxisSensorHandles(&g_six[0], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey))) g_sixN = 1;
+        } else if (style & HidNpadStyleTag_NpadJoyDual) {
+            if (R_SUCCEEDED(hidGetSixAxisSensorHandles(g_six, 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual))) g_sixN = 2;
+        }
+        for (int i = 0; i < g_sixN; i++) hidStartSixAxisSensor(g_six[i]);
+        if (g_sixN) logLine("light gun: motion from controller style %x", (unsigned)style);
+    }
+    if (!g_sixN) return false;
+    HidSixAxisSensorState st;
+    if (hidGetSixAxisSensorStates(g_six[g_sixN - 1], &st, 1) < 1) return false;
+    pitch = st.angular_velocity.x;
+    yaw = st.angular_velocity.z;
+    return true;
+}
+#endif
+
+static SDL_Rect gameRect(int fw, int fh);
+static void aimUpdate() {
+    if (!gunOn()) {
+        GUN.last = 0;
+        return;
+    }
+    const Uint32 now = SDL_GetTicks();
+    const float dt = GUN.last ? std::min(0.1f, (now - GUN.last) / 1000.f) : 0.f;
+    GUN.last = now;
+    const uint64_t h = P.held[0];
+    static uint64_t prev = 0;
+    const uint64_t down = h & ~prev;
+    prev = h;
+#ifndef COMET_PC
+    float gp = 0, gy = 0;
+    GUN.motion = readGyro(gp, gy);
+    if (GUN.motion) {
+        GUN.yaw -= gy * 360.f * dt;
+        GUN.pitch += gp * 360.f * dt;
+    }
+#else
+    float g[3];
+    GUN.motion = pcGyro(g);
+    if (GUN.motion) {
+        GUN.yaw -= g[1] * 57.2958f * dt;
+        GUN.pitch += g[0] * 57.2958f * dt;
+    }
+#endif
+    // the right stick nudges the aim (and is the only way without motion, on a Switch Lite)
+    float rx = P.sticks[0][1].x / 32767.f, ry = P.sticks[0][1].y / 32767.f;
+    if (std::fabs(rx) > 0.15f) GUN.yaw += rx * 50.f * dt;
+    if (std::fabs(ry) > 0.15f) GUN.pitch += ry * 30.f * dt;
+    if (down & HidNpadButton_R) GUN.yaw = GUN.pitch = 0;  // recentre: point at the middle, press R
+    GUN.trigger = h & HidNpadButton_ZR;
+    GUN.reload = h & HidNpadButton_ZL;
+#ifdef COMET_PC
+    int mx = 0, my = 0;
+    uint32_t mb = 0;
+    if (pcMouse(mx, my, mb) && lastW && lastH) {  // the mouse points straight at the picture
+        SDL_Rect r = gameRect(lastW, lastH);
+        GUN.yaw = ((mx - r.x) / (float)r.w * 2 - 1) * 25.f;
+        GUN.pitch = -((my - r.y) / (float)r.h * 2 - 1) * 15.f;
+    }
+    if (mb & 1) GUN.trigger = true;
+    if (mb & 2) GUN.reload = true;
+    if (mb & 4) GUN.yaw = GUN.pitch = 0;
+#endif
+    GUN.yaw = std::clamp(GUN.yaw, -40.f, 40.f);
+    GUN.pitch = std::clamp(GUN.pitch, -30.f, 30.f);
+    GUN.x = GUN.yaw / 25.f;      // 25 degrees either way reaches the sides
+    GUN.y = -GUN.pitch / 15.f;   // 15 degrees up or down reaches the top or bottom
+}
+
+// --- Retro TV ----------------------------------------------------------------------------------
+// Lumrift's Retro TV (--tv <seconds>): the game plays hands-off, its title screen and demos, like
+// an old TV channel. The buttons don't reach the game: A plays the game on screen (from then on
+// it's a normal game, saving as usual), B (or + or -) turns the TV off; anything else shows the
+// channel again. After <seconds> it's the next channel. While watching, nothing is saved: no
+// in-game saves, no resume point. Lumrift learns how it ended from tv-result.txt.
+static std::string tvNowPath() {  // written by Lumrift
+#ifdef COMET_PC
+    return sdPath("sdmc:/config/lumrift/tv-now.txt");
+#else
+    return "sdmc:/config/lumrift/tv-now.txt";
+#endif
+}
+static std::string tvResultPath() { return std::string(ROOT) + "/tv-result.txt"; }
+static const Uint32 TV_TUNE_MS = 2500;  // static while the game runs fast past its logos
+static struct {
+    bool on = false;       // a Retro TV channel
+    bool played = false;   // A was pressed: a normal game from then on
+    bool swallow = false;  // that A doesn't reach the game until it's let go
+    int seconds = 75;
+    int channel = 0;
+    std::string title, system;
+    Uint32 start = 0, shown = 0, playFrom = 0;
+    uint64_t lastHeld = 0;
+} TV;
+
+static bool tvWatching() { return TV.on && !TV.played; }
+static bool tvTuning() { return tvWatching() && SDL_GetTicks() - TV.start < TV_TUNE_MS; }
+
+static void tvLoad() {  // channel, title, system, (Lumrift's key)
+    std::vector<uint8_t> d;
+    if (!readFile(tvNowPath(), d)) return;
+    std::string l(d.begin(), d.end());
+    std::vector<std::string> f;
+    size_t a = 0;
+    for (size_t b; (b = l.find_first_of("\t\n", a)) != std::string::npos; a = b + 1) f.push_back(l.substr(a, b - a));
+    if (f.size() >= 3) {
+        TV.channel = atoi(f[0].c_str());
+        TV.title = f[1];
+        TV.system = f[2];
+    }
+}
+
+static void tvResult(const std::string& r) {
+    std::string line = r + "\n";
+    writeFile(tvResultPath(), line.data(), line.size());
+    logLine("retro tv: %s", r.c_str());
+}
+
+static void tvCaption() {
+    if (TV.title.empty()) toast("Retro TV  \xc2\xb7  A to play this game, B to turn the TV off");
+    else toast("CH %02d  \xc2\xb7  %s  \xc2\xb7  %s      A play  \xc2\xb7  B TV off", TV.channel, TV.title.c_str(), TV.system.c_str());
+    P.toastUntil = SDL_GetTicks() + 5000;  // long enough to read the channel
+}
+
+static void drawTvStatic() {
+    static SDL_Texture* noise = nullptr;
+    if (!noise) noise = SDL_CreateTexture(P.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, 320, 180);
+    SDL_SetRenderDrawColor(P.ren, 0, 0, 0, 255);
+    SDL_RenderClear(P.ren);
+    if (noise) {
+        void* px = nullptr;
+        int pitch = 0;
+        if (SDL_LockTexture(noise, nullptr, &px, &pitch) == 0) {
+            static uint32_t seed = 0x9e3779b9u;
+            for (int y = 0; y < 180; y++) {
+                uint32_t* row = (uint32_t*)((uint8_t*)px + y * pitch);
+                for (int x = 0; x < 320; x++) {
+                    seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+                    uint32_t v = 40 + (seed & 0x9f);
+                    row[x] = 0xff000000u | (v << 16) | (v << 8) | v;
+                }
+            }
+            SDL_UnlockTexture(noise);
+        }
+        SDL_RenderCopy(P.ren, noise, nullptr, nullptr);
+    }
+    if (TV.channel) {
+        char ch[16];
+        snprintf(ch, sizeof ch, "CH %02d", TV.channel);
+        text(P.bigFont ? P.bigFont : P.font, ch, 70, 50, SDL_Color{120, 255, 140, 255});
+    }
+}
+
+// Buttons while a channel is on. Returns false when Comet should close (TV off, or next channel).
+static bool tvInput() {
+    uint64_t all = P.held[0] | P.held[1] | P.held[2] | P.held[3];
+    if (TV.played) {
+        if (TV.swallow) {
+            if (all) for (int i = 0; i < 4; i++) P.held[i] = 0;
+            else TV.swallow = false;
+        }
+        return true;
+    }
+    uint64_t sticks = HidNpadButton_StickLLeft | HidNpadButton_StickLRight | HidNpadButton_StickLUp | HidNpadButton_StickLDown;
+#ifndef COMET_PC
+    sticks |= HidNpadButton_StickRLeft | HidNpadButton_StickRRight | HidNpadButton_StickRUp | HidNpadButton_StickRDown;
+#endif
+    uint64_t down = all & ~TV.lastHeld & ~sticks;
+    TV.lastHeld = all;
+    for (int i = 0; i < 4; i++) {
+        P.held[i] = 0;
+        P.sticks[i][0] = P.sticks[i][1] = HidAnalogStickState{};
+    }
+    if (down & HidNpadButton_A) {
+        TV.played = true;
+        TV.swallow = true;
+        TV.playFrom = SDL_GetTicks();
+        toast("Playing %s. Your progress saves as usual", TV.title.empty() ? "it" : TV.title.c_str());
+        return true;
+    }
+    if (down & (HidNpadButton_B | HidNpadButton_Plus | HidNpadButton_Minus)) {
+        tvResult("stop");
+        return false;
+    }
+    if (down) tvCaption();
+    if (TV.shown && SDL_GetTicks() - TV.shown > (Uint32)TV.seconds * 1000u) {
+        tvResult("next");
+        return false;
+    }
+    return true;
+}
+
 // --- frame rate ------------------------------------------------------------------------------
 // Frames shown in the last second ("Frame rate" in the pause menu).
 static int g_fpsShown = 0;
 static float g_fpsAverage = 0;  // over the last minute or so, for problem reports
+
+// How the game runs, for lumrift.com/compatibility: Lumrift reads session.txt when the game closes
+// (its Settings: Share how games run). Only whole seconds of ordinary play count: none with the
+// menu, rewind, fast-forward or Retro TV in them, and none played over Riftplay.
+static struct {
+    long secs = 0, slow = 0;  // seconds measured, and how many of them fell behind
+    double frames = 0;        // over those seconds, never more than the game asks for
+    bool skip = true;         // something else happened in this second (the first one is loading)
+} PERF;
+
+static void writeSession() {
+    if (!PERF.secs) return;
+    char b[400];
+    int n = snprintf(b, sizeof b, "seconds\t%ld\nfps\t%.2f\ntarget\t%.2f\nslow\t%ld\ncore\t%s\ngame\t", PERF.secs,
+                     PERF.frames / PERF.secs, P.av.timing.fps, PERF.slow, COMET_CORE);
+    std::string out = std::string(b, n) + P.gamePath.substr(P.gamePath.find_last_of("/\\") + 1) + "\n";
+    writeFile(std::string(ROOT) + "/session.txt", out.data(), out.size());
+    logLine("ran at %.1f of %.1f fps (%ld seconds measured, %ld slow)", PERF.frames / PERF.secs, P.av.timing.fps, PERF.secs, PERF.slow);
+}
+
 static void countFrame() {
     static Uint32 start = 0;
     static int n = 0;
@@ -1718,6 +2018,14 @@ static void countFrame() {
     if (!start) start = now;
     n++;
     if (now - start >= 1000) {
+        const double target = P.av.timing.fps;
+        if (!PERF.skip && target > 1 && now - start < 1500) {
+            const double fps = std::min(n * 1000.0 / (now - start), target);
+            PERF.secs++;
+            PERF.frames += fps;
+            if (fps < target * 0.95) PERF.slow++;
+        }
+        PERF.skip = false;
         g_fpsShown = (int)(n * 1000.0 / (now - start) + 0.5);
         if (now - start < 3000) g_fpsAverage = g_fpsAverage > 0 ? g_fpsAverage * 0.97f + g_fpsShown * 0.03f : (float)g_fpsShown;
         n = 0;
@@ -1733,6 +2041,19 @@ static void drawFps() {  // through SDL
     TTF_SizeUTF8(P.font, t, &w, &h);
     fill(14, 14, w + 24, h + 12, C_PANEL);
     text(P.font, t, 26, 20, C_ACCENT);
+}
+
+// The light gun's crosshair, through SDL.
+static void drawCrosshair() {
+    if (!gunOn() || !lastW) return;
+    if (GUN.x < -1 || GUN.x > 1 || GUN.y < -1 || GUN.y > 1) return;
+    SDL_Rect r = gameRect(lastW, lastH);
+    int cx = r.x + (int)((GUN.x + 1) / 2 * r.w), cy = r.y + (int)((GUN.y + 1) / 2 * r.h);
+    SDL_Color dark{0, 0, 0, 200}, light = GUN.trigger ? SDL_Color{255, 90, 90, 255} : SDL_Color{255, 255, 255, 255};
+    fill(cx - 13, cy - 3, 26, 6, dark);
+    fill(cx - 3, cy - 13, 6, 26, dark);
+    fill(cx - 12, cy - 1, 24, 2, light);
+    fill(cx - 1, cy - 12, 2, 24, light);
 }
 
 // Digits drawn with nothing but cleared rectangles (3x5 cells each), for frames that go straight
@@ -1800,6 +2121,23 @@ static void hwPresentDirect() {
             DG.blit(0, 0, lastW, lastH, x0, ph - bottom, x1, ph - top, GL_COLOR_BUFFER_BIT, smooth ? GL_LINEAR : GL_NEAREST);
         else
             DG.blit(0, 0, lastW, lastH, x0, ph - top, x1, ph - bottom, GL_COLOR_BUFFER_BIT, smooth ? GL_LINEAR : GL_NEAREST);
+    }
+    if (gunOn() && HW.directW && GUN.x >= -1 && GUN.x <= 1 && GUN.y >= -1 && GUN.y <= 1) {  // the crosshair
+        SDL_Rect d = gameRect(lastW, lastH);
+        int cx = ox + (int)((d.x + (GUN.x + 1) / 2 * d.w) * k), cy = oy + (int)((d.y + (GUN.y + 1) / 2 * d.h) * k);
+        int len = std::max(8, (int)(12 * k)), th = std::max(1, (int)(1 * k + 0.5f));
+        auto box = [&](int bx, int by, int bw, int bh, float r, float g, float b) {
+            DG.scissor(bx, ph - by - bh, bw, bh);
+            DG.clearColor(r, g, b, 1);
+            DG.clear(GL_COLOR_BUFFER_BIT);
+        };
+        DG.enable(GL_SCISSOR_TEST);
+        box(cx - len - 1, cy - th - 2, 2 * len + 2, 2 * th + 4, 0, 0, 0);
+        box(cx - th - 2, cy - len - 1, 2 * th + 4, 2 * len + 2, 0, 0, 0);
+        float cr = 1, cg = GUN.trigger ? 0.35f : 1, cb = GUN.trigger ? 0.35f : 1;
+        box(cx - len, cy - th, 2 * len, 2 * th, cr, cg, cb);
+        box(cx - th, cy - len, 2 * th, 2 * len, cr, cg, cb);
+        DG.disable(GL_SCISSOR_TEST);
     }
     if (G.fps && g_fpsShown) {
         int cell = std::max(2, (int)(4 * k + 0.5f));
@@ -2445,11 +2783,11 @@ static MenuResult pauseMenu() {
     int sel = 0;
     MenuResult result = MENU_RESUME;
     bool open = true;
-    enum { M_RESUME, M_SAVE, M_LOAD, M_TIME, M_HOTKEYS, M_SCREEN, M_SIZE, M_FAST3D, M_FPS, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_REPORT, M_RESET, M_QUIT, M_COUNT };
+    enum { M_RESUME, M_SAVE, M_LOAD, M_TIME, M_HOTKEYS, M_SCREEN, M_SIZE, M_FAST3D, M_FPS, M_GUN, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_REPORT, M_RESET, M_QUIT, M_COUNT };
     // The rows shown. Picture to phone is gone (it wasn't dependable); its row stays out.
     std::vector<int> items;
     for (int i = 0; i < M_COUNT; i++)
-        if (i != M_PICTURE && !(i == M_FAST3D && !(HW.on && HW.directOk))) items.push_back(i);
+        if (i != M_PICTURE && !(i == M_FAST3D && !(HW.on && HW.directOk)) && !(i == M_GUN && !GUN.device)) items.push_back(i);
     const int nItems = (int)items.size();
     // Wait for the menu combo to be released so it doesn't act straight away.
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
@@ -2472,6 +2810,17 @@ static MenuResult pauseMenu() {
                 case M_SIZE: G.size = (G.size + SIZE_COUNT + dir) % SIZE_COUNT; changed = true; break;
                 case M_FAST3D: G.fast3d = !G.fast3d; changed = true; break;
                 case M_FPS: G.fps = !G.fps; changed = true; break;
+                case M_GUN:
+                    G.gun = !G.gun;
+                    changed = true;
+                    retro_set_controller_port_device(GUN.port, G.gun ? GUN.device : P.padDevice[GUN.port]);
+                    GUN.yaw = GUN.pitch = 0;
+#ifdef COMET_PC
+                    if (G.gun) toast("Aim with the mouse (or a controller's motion) \xc2\xb7 click or RT shoots \xc2\xb7 right click or LT reloads");
+#else
+                    if (G.gun) toast("Aim by tilting the controller or with the right stick \xc2\xb7 ZR shoots \xc2\xb7 ZL reloads \xc2\xb7 R recentres");
+#endif
+                    break;
                 default: break;
             }
         }
@@ -2544,11 +2893,12 @@ static MenuResult pauseMenu() {
         vals[M_SIZE] = SIZE_NAMES[G.size];
         vals[M_FAST3D] = G.fast3d ? "Fast" : "Compatible";
         vals[M_FPS] = G.fps ? "Shown" : "Hidden";
+        vals[M_GUN] = G.gun ? "On (" + GUN.name + ")" : "Off";
         vals[M_CHEATS] = CHEATS.empty() ? "None" : on ? std::to_string(on) + " on" : std::to_string(CHEATS.size());
         vals[M_CONTROLS] = RM.game ? "This game's layout" : RM.custom ? "Custom" : G.swapAB ? "A and B swapped" : "Default";
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
         const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "Time machine", TXT_REWIND,
-                                       "Screen", "Size", "3D output", "Frame rate", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Report a problem", "Reset game", "Quit to Lumrift"};
+                                       "Screen", "Size", "3D output", "Frame rate", "Light gun", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Report a problem", "Reset game", "Quit to Lumrift"};
         for (int r = 0; r < nItems; r++) {
             int i = items[r], y = py + 114 + r * rowH;
             if (r == sel) fill(px + 30, y - 4, pw - 60, rowH - 3, C_HILITE);
@@ -2622,9 +2972,20 @@ static void paceFrame() {
 static bool openFonts() {
     std::string regS = SD("sdmc:/config/lumrift/fonts/SpaceGrotesk-Regular.ttf");
     std::string boldS = SD("sdmc:/config/lumrift/fonts/SpaceGrotesk-Bold.ttf");
-#ifdef COMET_PC
+#if defined(COMET_PC) && defined(_WIN32)
     if (!exists(regS)) regS = "C:/Windows/Fonts/segoeui.ttf";  // without Lumrift's fonts: Windows' own
     if (!exists(boldS)) boldS = "C:/Windows/Fonts/segoeuib.ttf";
+#elif defined(COMET_PC)
+    // Without Lumrift's fonts: a common Linux one (Debian/Ubuntu, then Arch and SteamOS paths).
+    static const char* const linuxFonts[][2] = {
+        {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"},
+        {"/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"},
+        {"/usr/share/fonts/noto/NotoSans-Regular.ttf", "/usr/share/fonts/noto/NotoSans-Bold.ttf"},
+        {"/usr/share/fonts/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/liberation/LiberationSans-Bold.ttf"}};
+    for (auto& f : linuxFonts) {
+        if (!exists(regS) && exists(f[0])) regS = f[0];
+        if (!exists(boldS) && exists(f[1])) boldS = f[1];
+    }
 #endif
     const char* reg = regS.c_str();
     const char* bold = boldS.c_str();
@@ -2779,6 +3140,10 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--return" && i + 1 < argc) ret = argv[++i];
         else if (a == "--resume") resume = true;  // Lumrift's Continue: start from the resume point
+        else if (a == "--tv" && i + 1 < argc) {  // a Retro TV channel, shown this many seconds
+            TV.on = true;
+            TV.seconds = std::clamp(atoi(argv[++i]), 15, 600);
+        }
         else if (a == "--riftplay" && i + 1 < argc) riftUrl = argv[++i];  // a game with a friend (riftplay.h)
         else if (a == "--riftplay-host") riftHost = true;
         else if (a == "--saves-from" && i + 1 < argc) g_engineDir = SD(argv[++i]);
@@ -2840,6 +3205,7 @@ int main(int argc, char** argv) {
             mkdirs(g_engineDir + "/states/" + COMET_CORE);
         }
     }
+    remove((std::string(ROOT) + "/session.txt").c_str());  // the last game's, if Lumrift didn't take it
     g_log = fopen((std::string(ROOT) + "/last-run.log").c_str(), "w");
     {
         u64 total = 0, used = 0;
@@ -2943,9 +3309,18 @@ int main(int argc, char** argv) {
         if (P.audio) SDL_PauseAudioDevice(P.audio, 0);
         loadSram();
         loadGameSettings();
+        if (G.gun && GUN.device) retro_set_controller_port_device(GUN.port, GUN.device);  // this game's light gun
+        if (GUN.device) logLine("light gun available: %s (port %u)%s", GUN.name.c_str(), GUN.port + 1, G.gun ? ", plugged in" : "");
         remapLoad();
         loadCheats();
-        toast(TXT_MENU_HINT);
+        if (TV.on) {
+            resume = false;  // a channel always starts the game fresh
+            tvLoad();
+            remove(tvResultPath().c_str());
+            TV.start = SDL_GetTicks();
+        } else {
+            toast(TXT_MENU_HINT);
+        }
         // The resume point (made here or on another device, Cloud saves bring it over) is loaded
         // once the game has run a few frames: some emulators (N64) can't take a state before.
         bool resumePending = resume && exists(statePath(-1));
@@ -2953,7 +3328,7 @@ int main(int argc, char** argv) {
         psmInitialize();
         bool wasFocused = true;
 #endif
-        ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
+        if (!TV.on) ra::start(P.gamePath, g_gameExt, P.gameData.data(), P.gameData.size());
         logLine("achievements: %s", ra::signedIn() ? "signing in" : "off (not signed in)");
 
         bool rift = false;
@@ -2989,9 +3364,12 @@ int main(int argc, char** argv) {
             }
             if (phonepad::running())
                 for (int i = 1; i < 4; i++) P.held[i] |= phonepad::held(i);  // phones are players 2-4
+            if (TV.on && !tvInput()) break;
+            aimUpdate();
             uint64_t combo = HidNpadButton_Plus | HidNpadButton_Minus;
             if ((P.held[0] & combo) == combo) {
                 rumbleApply(true);
+                PERF.skip = true;
                 if (pauseMenu() == MENU_QUIT) break;
                 continue;
             }
@@ -3056,10 +3434,11 @@ int main(int argc, char** argv) {
                 }
             }
             g_frame++;
-            g_direct = HW.on && HW.directOk && G.fast3d && !overlayWanted();
-            // No rewinding or fast-forward with a friend: both games have to stay the same.
-            bool rewinding = !g_netFrame && G.hotkeys && (P.held[0] & HidNpadButton_ZL);
-            bool fast = !g_netFrame && G.hotkeys && (P.held[0] & HidNpadButton_ZR) && !rewinding;
+            g_direct = HW.on && HW.directOk && G.fast3d && !overlayWanted() && !tvTuning();
+            // No rewinding or fast-forward with a friend (both games have to stay the same), or with a
+            // light gun (those buttons shoot).
+            bool rewinding = !g_netFrame && G.hotkeys && !gunOn() && (P.held[0] & HidNpadButton_ZL);
+            bool fast = !g_netFrame && G.hotkeys && !gunOn() && (P.held[0] & HidNpadButton_ZR) && !rewinding;
             if (rewinding) {
                 // Step back and show that moment (no sound while rewinding).
                 if (RW.step()) {
@@ -3068,7 +3447,8 @@ int main(int argc, char** argv) {
                     if (P.audio) { SDL_ClearQueuedAudio(P.audio); audioReset(); }
                 }
             } else {
-                int runs = fast ? 3 : 1;
+                const bool tuning = tvTuning();
+                int runs = tuning ? 8 : fast ? 3 : 1;  // Retro TV tuning in: past the logos, quietly
                 for (int r = 0; r < runs; r++) {
                     runCore();
                     if (g_netFrame && riftplay::hashDue()) {  // both games still the same?
@@ -3079,9 +3459,14 @@ int main(int argc, char** argv) {
                     if (G.hotkeys && !g_netFrame) RW.capture();  // no rewind history unless rewind is on
                     if (r < runs - 1) P.audioBuf.clear();  // fast-forward: keep one frame's sound
                 }
+                if (tuning) P.audioBuf.clear();
                 if (!P.audioBuf.empty()) {
                     queueAudio(P.audioBuf.data(), P.audioBuf.size() / 2);
                     P.audioBuf.clear();
+                }
+                if (tvWatching() && !tuning && !TV.shown) {  // the picture appears: say which channel this is
+                    TV.shown = SDL_GetTicks();
+                    tvCaption();
                 }
             }
             if (resumePending && g_frame >= 3) {
@@ -3095,7 +3480,7 @@ int main(int argc, char** argv) {
             if (g_frame == 3) stateBuffer(retro_serialize_size());  // while there's memory to spare
             if (!resumePending && g_frame >= 3) g_safetyReady = true;
             batteryCheck();
-            if (g_safetyReady && G.timeMachine && !rewinding && !g_netFrame && !g_netGuest) TMACHINE.tick();
+            if (g_safetyReady && G.timeMachine && !tvWatching() && !rewinding && !g_netFrame && !g_netGuest) TMACHINE.tick();
             else TMACHINE.last = 0;
 #ifndef COMET_PC
             bool focused = appletGetFocusState() == AppletFocusState_InFocus;
@@ -3103,13 +3488,18 @@ int main(int argc, char** argv) {
             wasFocused = focused;
 #endif
             rumbleApply();
+            if (rewinding || fast || g_netFrame || rift || tvWatching()) PERF.skip = true;
             countFrame();
-            if (g_direct) {
+            if (tvTuning()) {
+                drawTvStatic();
+                SDL_RenderPresent(P.ren);
+            } else if (g_direct) {
                 hwPresentDirect();
             } else {
                 drawGame();
                 drawToast();
                 drawBanner();
+                drawCrosshair();
                 drawFps();
                 SDL_RenderPresent(P.ren);
             }
@@ -3124,7 +3514,7 @@ int main(int argc, char** argv) {
                     logLine("middle pixel %02x%02x%02x", m[0], m[1], m[2]);
                 }
             }
-            if (SDL_GetTicks() - lastSave > 10000) {  // keep in-game saves safe even if the Switch is turned off
+            if (!tvWatching() && SDL_GetTicks() - lastSave > 10000) {  // keep in-game saves safe even if the Switch is turned off
                 saveSram();
                 lastSave = SDL_GetTicks();
             }
@@ -3138,9 +3528,13 @@ int main(int argc, char** argv) {
 #endif
         rumbleApply(true);
         phonepad::stop();
-        saveSram();
-        logLine("saving the resume state");
-        if (!g_netGuest && !keepOldResume() && saveState(-1)) writeResumeInfo();  // so Lumrift can offer "continue where you left off", on any device
+        if (TV.on && TV.played) tvResult("play " + std::to_string((SDL_GetTicks() - TV.playFrom) / 1000));
+        writeSession();
+        if (!tvWatching()) {  // Retro TV: nothing saved from watching
+            saveSram();
+            logLine("saving the resume state");
+            if (!g_netGuest && !keepOldResume() && saveState(-1)) writeResumeInfo();  // so Lumrift can offer "continue where you left off", on any device
+        }
         ra::shutdown();
         // Sound off first: if a core fails while closing, SDL's sound thread isn't left running.
         if (P.audio) {

@@ -227,6 +227,27 @@ static void openPads() {
     }
 }
 
+// --- mouse and gyro, for light guns --------------------------------------------------------
+static int g_mouseX = 640, g_mouseY = 360;
+static uint32_t g_mouseButtons = 0;
+static bool g_mouseNews = false;
+
+bool pcMouse(int& x, int& y, uint32_t& buttons) {
+    x = g_mouseX;
+    y = g_mouseY;
+    buttons = g_mouseButtons;
+    bool news = g_mouseNews;
+    g_mouseNews = false;
+    return news;
+}
+
+bool pcGyro(float out[3]) {
+    SDL_GameController* c = g_pads[0];
+    if (!c || !SDL_GameControllerHasSensor(c, SDL_SENSOR_GYRO)) return false;
+    if (!SDL_GameControllerIsSensorEnabled(c, SDL_SENSOR_GYRO)) SDL_GameControllerSetSensorEnabled(c, SDL_SENSOR_GYRO, SDL_TRUE);
+    return SDL_GameControllerGetSensorData(c, SDL_SENSOR_GYRO, out, 3) == 0;
+}
+
 void pcRumble(int player, uint16_t strong, uint16_t weak) {
     if (player < 0 || player > 3 || !g_pads[player]) return;
     SDL_GameControllerRumble(g_pads[player], strong, weak, 1000);  // re-sent while it lasts
@@ -287,6 +308,18 @@ bool appletMainLoop() {
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) g_quit = true;
         else if (e.type == SDL_CONTROLLERDEVICEADDED || e.type == SDL_CONTROLLERDEVICEREMOVED) openPads();
+        else if (e.type == SDL_MOUSEMOTION) {  // in Comet's 1280x720 layout (the renderer's logical size)
+            g_mouseX = e.motion.x;
+            g_mouseY = e.motion.y;
+            g_mouseNews = true;
+        } else if (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP) {
+            uint32_t bit = e.button.button == SDL_BUTTON_LEFT ? 1 : e.button.button == SDL_BUTTON_RIGHT ? 2 : e.button.button == SDL_BUTTON_MIDDLE ? 4 : 0;
+            if (e.type == SDL_MOUSEBUTTONDOWN) g_mouseButtons |= bit;
+            else g_mouseButtons &= ~bit;
+            g_mouseX = e.button.x;
+            g_mouseY = e.button.y;
+            g_mouseNews = true;
+        }
         else if ((e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) && g_pcKeyEvent && !e.key.repeat) {
             unsigned rk = retroKeyFor(e.key.keysym);
             uint32_t ch = 0;
