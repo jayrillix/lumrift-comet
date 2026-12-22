@@ -87,7 +87,7 @@ jobs:
         run: |
           mkdir -p include
           curl -fsSL -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
-          tag=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/RetroAchievements/rcheevos 'v*' | head -n 1 | sed 's|.*refs/tags/||')
+          tag=v12.5.0  # pinned: the project is moving its files around, so a newer one needs a look first
           git clone -q --depth 1 --branch "$tag" https://github.com/RetroAchievements/rcheevos rc
           echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt
       - name: Build comet.exe
@@ -116,6 +116,45 @@ jobs:
         with:
           name: comet-windows
           path: lumrift-comet-windows.zip
+          retention-days: 14
+
+  # Comet for Linux (x86_64): what Lumrift for Steam Deck installs from its Store. Built on
+  # Debian Bookworm, whose older glibc runs on SteamOS and other current distributions, with
+  # SDL2, SDL2_ttf and libcurl bundled in lib/ (SteamOS has no apt to install them).
+  linux:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - name: Tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq g++ make pkg-config git curl zip patchelf ca-certificates \
+              libsdl2-dev libsdl2-ttf-dev libcurl4-openssl-dev zlib1g-dev > /dev/null
+      - uses: actions/checkout@v4
+      - name: libretro.h and rcheevos
+        run: |
+          mkdir -p include
+          curl -fsSL -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
+          tag=v12.5.0  # pinned: the project is moving its files around, so a newer one needs a look first
+          git clone -q --depth 1 --branch "$tag" https://github.com/RetroAchievements/rcheevos rc
+          echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt
+      - name: Build comet
+        run: |
+          make -f Makefile.pc -j4 2> build.log || { grep -n -m 40 -E "error|undefined reference" build.log; exit 1; }
+          strip comet && ls -la comet
+      - name: Package
+        run: |
+          out=lumrift-comet; mkdir -p $out/cores
+          cp comet LICENSE $out/
+          cp README-PC.txt $out/README.txt
+          cp rc/LICENSE $out/LICENSE-rcheevos.txt 2>/dev/null || true
+          bash tools/bundle-libs.sh $out comet
+          ldd $out/comet | grep -v "not found" > /dev/null
+          zip -qry lumrift-comet-linux-x86_64.zip $out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comet-linux
+          path: lumrift-comet-linux-x86_64.zip
           retention-days: 14
 
   # The same cores for Windows, from the same commits: Lumrift Milky Way's Store installs these
@@ -154,7 +193,7 @@ jobs:
           retention-days: 14
 
   release:
-    needs: [comet, windows, cores-windows]
+    needs: [comet, windows, linux, cores-windows]
     if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -171,14 +210,20 @@ jobs:
         run: |
           ls -la out
           [ -n "$(ls out/*.nro 2>/dev/null)" ] || { echo "nothing built"; exit 1; }
+          # The last release is deleted below, so never swap it for one without Comet for PC or Linux.
+          for f in lumrift-comet-windows.zip lumrift-comet-linux-x86_64.zip; do
+            [ -s "out/$f" ] || { echo "::error::$f is missing: keeping the last release"; exit 1; }
+          done
           git archive --format=tar.gz --prefix=lumrift-comet/ -o out/lumrift-comet-source.tar.gz HEAD
           {
             echo "Automatic build of ${GITHUB_SHA::7}."
             echo
             echo "Each comet-<core>.nro is Lumrift Comet built with one libretro core. Lumrift installs these for you;"
+            echo "to run one by hand, start it with a game path."
             echo "lumrift-comet-windows.zip is Comet for PC, which Lumrift Milky Way installs from its Store, with"
             echo "<core>_libretro.dll.zip: the same cores built for Windows from the same commits (cores.list)."
-            echo "to run one by hand, start it with a game path. Source for Comet and for every core is attached,"
+            echo "lumrift-comet-linux-x86_64.zip is Comet for x86_64 Linux and the Steam Deck."
+            echo "Source for Comet and for every core is attached,"
             echo "as the GPL requires (each core's exact commit is in its .source.txt)."
           } > notes.md
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true

@@ -1,5 +1,5 @@
 # Lumrift Comet for PC: one comet.exe that loads any libretro core (<core>_libretro.dll) given
-# with -L. Windows (MSYS2 UCRT64) is what's released; Linux builds too, for testing.
+# with -L. Released for Windows (MSYS2 UCRT64) and x86_64 Linux (Steam Deck).
 #   make -f Makefile.pc            (needs include/libretro.h and rcheevos in rc/, see build-pc.sh)
 # SPDX-License-Identifier: MIT
 VERSION ?= 0.2.0
@@ -13,7 +13,8 @@ ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
   PLATFORM_LIBS := -mwindows -static-libgcc -static-libstdc++ -lws2_32 -Wl,--stack,16777216
 else
   TARGET := comet
-  PLATFORM_LIBS := -ldl -lpthread
+  # Libraries bundled next to it (tools/bundle-libs.sh) are found in lib/, for the Steam Deck.
+  PLATFORM_LIBS := -ldl -lpthread -Wl,-rpath,'$$ORIGIN/lib'
 endif
 
 FLAGS := -O2 -Wall -DCOMET_PC -DCOMET_VERSION=\"$(VERSION)\" -DRC_CLIENT_SUPPORTS_HASH -DRC_DISABLE_LUA \

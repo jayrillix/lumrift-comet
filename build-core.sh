@@ -31,9 +31,9 @@ if [ ! -d lc ]; then
     ( cd lc-src && git log -1 --format="libretro/libretro-common %H" ) > lc/SOURCE.txt
 fi
 
-# rcheevos (RetroAchievements, MIT): the newest release, compiled into Comet.
+# rcheevos (RetroAchievements, MIT), compiled into Comet.
 if [ ! -d rc ]; then
-    tag=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/RetroAchievements/rcheevos 'v*' | head -n 1 | sed 's|.*refs/tags/||')
+    tag=v12.5.0  # pinned: the project is moving its files around, so a newer one needs a look first
     git clone --depth 1 --branch "$tag" https://github.com/RetroAchievements/rcheevos rc > /tmp/rc.log 2>&1 || fail "rcheevos clone failed" /tmp/rc.log
     echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt
 fi
