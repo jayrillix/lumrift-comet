@@ -2215,6 +2215,13 @@ static void textClipped(TTF_Font* f, std::string s, int x, int y, int maxW, SDL_
     text(f, s, x, y, c);
 }
 
+// The bar behind the chosen row, centred on its capitals whatever font is in use. y is where the row's text starts.
+static void rowBar(int px, int y, int pw, int h) {
+    int top = 0;
+    TTF_GlyphMetrics(P.font, 'H', nullptr, nullptr, nullptr, &top, nullptr);
+    fill(px + 30, y + TTF_FontAscent(P.font) - top / 2 - h / 2, pw - 60, h, C_HILITE);
+}
+
 static void drawPanel(int px, int py, int pw, int ph) {
     fill(px, py, pw, ph, C_PANEL);
     fill(px, py, pw, 5, C_ACCENT);
@@ -2251,7 +2258,7 @@ static void cheatMenu() {
         text(P.font, n ? std::to_string(n) + " codes, " + std::to_string(on) + " on" : "No codes for this game", px + 46, py + 82, C_DIM);
         for (int r = 0; r < rows && scroll + r < n; r++) {
             int i = scroll + r, y = py + 132 + r * rowH;
-            if (i == sel) fill(px + 30, y - 6, pw - 60, rowH - 6, C_HILITE);
+            if (i == sel) rowBar(px, y, pw, rowH - 6);
             textClipped(P.font, CHEATS[i].desc.empty() ? CHEATS[i].code : CHEATS[i].desc, px + 48, y + 2, pw - 230, C_TEXT);
             textRight(P.font, CHEATS[i].on ? "On" : "Off", px + pw - 50, y + 2, CHEATS[i].on ? C_TEXT : C_DIM);
         }
@@ -2426,7 +2433,7 @@ static void playerOrderMenu() {
         text(P.font, "Player " + std::to_string(next + 1) + ": press the bottom button (Xbox A) on its controller", px + 46, py + 82, C_DIM);
         for (int i = 0; i < 4; i++) {
             int y = py + 140 + i * 56;
-            if (i == next) fill(px + 30, y - 6, pw - 60, 50, C_HILITE);
+            if (i == next) rowBar(px, y, pw, 48);
             text(P.font, "Player " + std::to_string(i + 1), px + 48, y + 2, C_TEXT);
             textRight(P.font, i < (int)names.size() && !names[i].empty() ? names[i] : (i == 0 ? "Keyboard" : "None"), px + pw - 50, y + 2,
                       i < next ? C_TEXT : C_DIM);
@@ -2605,7 +2612,7 @@ static void controlsMenu() {
                      (P.sys.library_name ? P.sys.library_name : COMET_CORE) + " game", px + 46, py + 82, C_DIM);
         for (int row = 0; row < rows && scroll + row < n; row++) {
             int i = scroll + row, y = py + 132 + row * rowH;
-            if (i == sel) fill(px + 30, y - 6, pw - 60, rowH - 6, C_HILITE);
+            if (i == sel) rowBar(px, y, pw, rowH - 6);
             std::string label, val;
             if (i == C_SWAP) { label = "Swap A and B"; val = G.swapAB ? "On" : "Off"; }
             else if (i == C_SCOPE) { label = "Layout is for"; val = RM.game ? "This game only" : "All games of this system"; }
@@ -2622,7 +2629,7 @@ static void controlsMenu() {
                 val = physName(RM.src[r] == 0xff ? -1 : RM.src[r]) + ((RM.turbo & (1u << r)) ? "  (turbo)" : "");
             }
             textClipped(P.font, label, px + 48, y + 2, pw / 2 - 40, C_TEXT);
-            textRight(P.font, val, px + pw - 50, y + 2, i >= C_FIRST ? C_TEXT : C_DIM);
+            textRight(P.font, val, px + pw - 50, y + 2, i >= C_FIRST || i == sel ? C_TEXT : C_DIM);
         }
         text(P.font, sel >= C_FIRST ? "A  Change       X  Turbo       Y  None       B  Back" : "A  Select       B  Back",
              W / 2, py + ph + 18, C_TEXT, true);
@@ -2768,7 +2775,7 @@ static bool reportMenu() {
         text(P.font, "What's wrong with this game?", px + 46, py + 82, C_DIM);
         for (int i = 0; i < n; i++) {
             int y = py + 126 + i * rowH;
-            if (i == sel) fill(px + 30, y - 5, pw - 60, rowH - 6, C_HILITE);
+            if (i == sel) rowBar(px, y, pw, rowH - 6);
             text(P.font, KINDS[i][1], px + 48, y, C_TEXT);
         }
         text(P.font, "Sends the game's name, your choice and Comet's log.", W / 2, py + ph - 84, C_DIM, true);
@@ -2880,9 +2887,10 @@ static MenuResult pauseMenu() {
 
         drawGame();
         fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, rowH = nItems > 14 ? 37 : 40;
-        int ph = 128 + nItems * rowH + 10;
-        int py = std::max(4, (H - ph) / 2 - 16);
+        const int px = 150, pw = 980, hintH = 54;
+        // However many rows this game has, the panel and the button hints under it stay on the screen.
+        const int rowH = std::min(40, (H - 12 - hintH - 128) / nItems);
+        const int ph = 128 + nItems * rowH, py = std::max(12, (H - hintH - ph) / 2);
         drawPanel(px, py, pw, ph);
         textClipped(P.bigFont, P.gameBase, px + 44, py + 22, pw - 88, C_TEXT);
         text(P.font, P.sys.library_name ? P.sys.library_name : COMET_CORE, px + 46, py + 74, C_DIM);
@@ -2903,8 +2911,8 @@ static MenuResult pauseMenu() {
         const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "Time machine", TXT_REWIND,
                                        "Screen", "Size", "3D output", "Frame rate", "Light gun", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Report a problem", "Reset game", "Quit to Lumrift"};
         for (int r = 0; r < nItems; r++) {
-            int i = items[r], y = py + 114 + r * rowH;
-            if (r == sel) fill(px + 30, y - 4, pw - 60, rowH - 3, C_HILITE);
+            int i = items[r], y = py + 112 + r * rowH;
+            if (r == sel) rowBar(px, y, pw, rowH - 2);
             text(P.font, labels[i], px + 48, y, C_TEXT);
             if (!vals[i].empty()) textRight(P.font, vals[i], px + pw - 50, y, C_TEXT);
         }
