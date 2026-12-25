@@ -247,13 +247,13 @@ static void onRow(SDL_Renderer* ren, float x, float y, float w) {
     for (int i = 0; i < 3; i++) SDL_RenderCopyF(ren, t, &s[i], &d[i]);
 }
 
-// Christmas lights, along the top of the screen.
-static void lights(SDL_Renderer* ren) {
+// Christmas lights, along the top of the menu, w wide. The game beside it is left alone.
+static void lights(SDL_Renderer* ren, int w) {
     if (!showing || !showing->lights || level < 0.01f) return;
     static const SDL_Color BULBS[] = {{255, 77, 94, 255}, {255, 201, 51, 255}, {61, 255, 158, 255}, {89, 180, 255, 255}, {204, 119, 255, 255}};
     Art& p = art(ren);
-    const int swags = 6, per = 4, y = -4;
-    const float left = 0, span = W / (float)swags, t = g_motion ? 0.f : SDL_GetTicks() / 1000.f;
+    const int swags = std::max(1, (w + 100) / 200), per = 4, y = -4;
+    const float left = 0, span = w / (float)swags, t = g_motion ? 0.f : SDL_GetTicks() / 1000.f;
     auto sag = [&](float q, int i) { return 4 * q * (1 - q) * (8 + i * 5 % 3 + std::sin(t / 2.6f + i) * 0.8f); };
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(ren, 58, 96, 78, (Uint8)(255 * level));

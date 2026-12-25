@@ -1901,8 +1901,13 @@ static void panel(int w, std::string title, const std::string& sub, float k = 1)
         int sx = (int)((s >> 16) % (unsigned)w), sy = (int)((s >> 5) % H), d = i % 5 ? 1 : 2;
         fill(x + sx, sy, d, d, {244, 238, 255, (Uint8)(40 + (s >> 24) % 90)});
     }
-    if (k >= 1) events::behind(P.ren);
-    events::lights(P.ren);
+    if (k >= 1) {  // an event stays inside the menu: the game beside it is left alone
+        const SDL_Rect inside{0, 0, w, H};
+        SDL_RenderSetClipRect(P.ren, &inside);
+        events::behind(P.ren);
+        events::lights(P.ren, w);
+        SDL_RenderSetClipRect(P.ren, nullptr);
+    }
     // Lumrift's logo, as at the top of lumrift.com, then what this page is.
     drawStar(x + PAD, 27, 30);
     text(P.headSmall, "Lumrift", x + PAD + 39, midY(P.headSmall, 42), C_ACCENT);
