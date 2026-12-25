@@ -1885,7 +1885,9 @@ static int midY(TTF_Font* f, int cy) {
     return cy - TTF_FontAscent(f) + top / 2;
 }
 
-static const int PAD = 28, TOP = 116, FOOT = 664;  // of a panel: its margin, where rows start, the middle of the hints
+#include "events.h"  // the same snow and lights as lumrift.com, when there's an event
+
+static const int PAD = 28, TOP = 137, FOOT = 664;  // of a panel: its margin, where rows start, the middle of the hints
 
 // The panel and its heading. w is its width; k slides it in (0 to 1).
 static void panel(int w, std::string title, const std::string& sub, float k = 1) {
@@ -1899,16 +1901,23 @@ static void panel(int w, std::string title, const std::string& sub, float k = 1)
         int sx = (int)((s >> 16) % (unsigned)w), sy = (int)((s >> 5) % H), d = i % 5 ? 1 : 2;
         fill(x + sx, sy, d, d, {244, 238, 255, (Uint8)(40 + (s >> 24) % 90)});
     }
-    drawStar(x + PAD, 28, 44);
+    if (k >= 1) events::behind(P.ren);
+    events::lights(P.ren);
+    // Lumrift's logo, as at the top of lumrift.com, then what this page is.
+    drawStar(x + PAD, 27, 30);
+    text(P.headSmall, "Lumrift", x + PAD + 39, midY(P.headSmall, 42), C_ACCENT);
     TTF_Font* f = P.headFont;
-    if (textW(f, title) > w - PAD * 2 - 58) f = P.headSmall;
-    textClipped(f, title, x + PAD + 58, midY(f, sub.empty() ? 50 : 41), w - PAD * 2 - 58, C_TEXT);
-    if (!sub.empty()) textClipped(P.small, sub, x + PAD + 58, midY(P.small, 71), w - PAD * 2 - 58, C_DIM);
+    if (textW(f, title) > w - PAD * 2) f = P.headSmall;
+    textClipped(f, title, x + PAD, midY(f, 79), w - PAD * 2, C_TEXT);
+    textClipped(P.small, sub, x + PAD, midY(P.small, 105), w - PAD * 2, C_DIM);
 }
 
 // One row: a purple button when it's the chosen one. y is its top. Returns the colour its text should be.
 static SDL_Color rowBack(int x, int y, int w, int h, bool on) {
-    if (on) roundFill(x + PAD - 12, y, w - PAD * 2 + 24, h, 9, C_ACCENT);
+    if (on) {
+        roundFill(x + PAD - 12, y, w - PAD * 2 + 24, h, 9, C_ACCENT);
+        events::onRow(P.ren, (float)(x + PAD - 12), (float)y, (float)(w - PAD * 2 + 24));
+    }
     return on ? C_INK : C_TEXT;
 }
 static void row(int x, int y, int w, int h, bool on, const std::string& label, const std::string& value = "", bool strong = false) {
@@ -2377,7 +2386,7 @@ static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
 // Cheat list: A turns a code on or off, B goes back.
 static void cheatMenu() {
     int sel = 0, scroll = 0;
-    const int rows = 10, rowH = 52, pw = 760;
+    const int rows = 10, rowH = 50, pw = 760;
     while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
@@ -2441,7 +2450,7 @@ static bool overlayWanted() {
 static void achievementsMenu() {
     std::vector<ra::Entry> list = ra::list();
     int sel = 0, scroll = 0;
-    const int rows = 7, rowH = 74, pw = 760;
+    const int rows = 7, rowH = 72, pw = 760;
     while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
@@ -2682,7 +2691,7 @@ static void phoneMenu(bool pics = false) {
 static void controlsMenu() {
     enum { C_SWAP, C_SCOPE, C_PLAYERS, C_PHONE, C_RESET, C_FIRST };
     int sel = 0, scroll = 0;
-    const int rows = 10, rowH = 52, pw = 760;
+    const int rows = 10, rowH = 50, pw = 760;
     bool dirty = false;
     while (appletMainLoop()) {
         uint64_t down;
@@ -2976,6 +2985,7 @@ static MenuResult pauseMenu() {
     MenuResult result = MENU_RESUME;
     bool open = true;
     enum { M_RESUME, M_SAVE, M_LOAD, M_TIME, M_SETTINGS, M_CONTROLS, M_CHEATS, M_ACHIEVEMENTS, M_REPORT, M_RESET, M_QUIT, M_COUNT };
+    events::open();
     const Uint32 opened = SDL_GetTicks();
     // Wait for the menu combo to be released so it doesn't act straight away.
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
@@ -3037,7 +3047,7 @@ static MenuResult pauseMenu() {
         }
 
         drawGame();
-        const int pw = 560, rowH = 46;
+        const int pw = 560, rowH = 43;
         const float t = std::min(1.f, (SDL_GetTicks() - opened) / 140.f), k = 1 - (1 - t) * (1 - t);
         const int x = (int)(-pw * (1 - k));
         std::string tags, title = gameTitle(&tags), core = P.sys.library_name ? P.sys.library_name : COMET_CORE;
@@ -3053,7 +3063,7 @@ static MenuResult pauseMenu() {
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
         static const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "Time machine", "Settings", "Controls", "Cheats & GameShark",
                                               "Achievements", "Report a problem", "Reset game", "Quit to Lumrift"};
-        int y = TOP - 10;
+        int y = TOP - 2;
         for (int i = 0; i < M_COUNT; i++) {
             if (i == M_SETTINGS || i == M_REPORT) {  // a thin line between the groups
                 fill(x + PAD - 12, y + 5, pw - PAD * 2 + 24, 1, C_LINE);
