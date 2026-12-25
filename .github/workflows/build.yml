@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: libretro.h
-        run: mkdir -p include && curl -fsSL -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
+        run: mkdir -p include && curl -fsSL --retry 5 --retry-all-errors -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
       - name: Build
         env:
           CORE_CMAKE: ${{ matrix.cmake }}
@@ -86,7 +86,7 @@ jobs:
       - name: libretro.h and rcheevos
         run: |
           mkdir -p include
-          curl -fsSL -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
+          curl -fsSL --retry 5 --retry-all-errors -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
           tag=v12.5.0  # pinned: the project is moving its files around, so a newer one needs a look first
           git clone -q --depth 1 --branch "$tag" https://github.com/RetroAchievements/rcheevos rc
           echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt
@@ -134,7 +134,7 @@ jobs:
       - name: libretro.h and rcheevos
         run: |
           mkdir -p include
-          curl -fsSL -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
+          curl -fsSL --retry 5 --retry-all-errors -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
           tag=v12.5.0  # pinned: the project is moving its files around, so a newer one needs a look first
           git clone -q --depth 1 --branch "$tag" https://github.com/RetroAchievements/rcheevos rc
           echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt
@@ -213,6 +213,10 @@ jobs:
           # The last release is deleted below, so never swap it for one without Comet for PC or Linux.
           for f in lumrift-comet-windows.zip lumrift-comet-linux-x86_64.zip; do
             [ -s "out/$f" ] || { echo "::error::$f is missing: keeping the last release"; exit 1; }
+          done
+          # Nor for one without a system people already have.
+          for n in $(sed 's/#.*//' cores.list | cut -d'|' -f1); do
+            [ -s "out/comet-$n.nro" ] || { echo "::error::comet-$n.nro is missing: keeping the last release"; exit 1; }
           done
           git archive --format=tar.gz --prefix=lumrift-comet/ -o out/lumrift-comet-source.tar.gz HEAD
           {
