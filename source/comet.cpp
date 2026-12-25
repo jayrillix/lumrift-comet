@@ -62,11 +62,11 @@ static const char* DEFAULT_RETURN = "sdmc:/switch/lumrift/lumrift.nro";
 #define ROOT SD("sdmc:/config/lumrift-comet")  // in Lumrift's folder on the PC
 // Button names on a PC (Xbox-style pads; Esc on the keyboard).
 #define TXT_MENU_HINT "Press both sticks in (or Esc) for the menu"
-#define TXT_REWIND "Rewind (LT) and fast-forward (RT)"
+#define TXT_REWIND "Hold LT to go back a few seconds, or RT to speed up."
 #else
 static const char* ROOT = "sdmc:/config/lumrift-comet";
 #define TXT_MENU_HINT "Press + and \xe2\x88\x92 together for the menu"
-#define TXT_REWIND "Rewind (ZL) and fast-forward (ZR)"
+#define TXT_REWIND "Hold ZL to go back a few seconds, or ZR to speed up."
 #endif
 
 static bool g_traceEnv = false;  // while the core sets up its graphics: log every request it makes
@@ -190,6 +190,8 @@ static struct {
     std::string systemDir, saveDir, gameBase, gamePath;
     TTF_Font* font = nullptr;
     TTF_Font* bigFont = nullptr;
+    // The menus': rows, small print, and headings (Unbounded) in two sizes.
+    TTF_Font *ui = nullptr, *small = nullptr, *headFont = nullptr, *headSmall = nullptr;
     retro_system_info sys{};
     retro_system_av_info av{};
     std::vector<uint8_t> gameData;
@@ -1462,8 +1464,7 @@ static bool loadState(int slot) {
 }
 
 // Lumrift's colors (the same as lumrift.com).
-static const SDL_Color C_TEXT{244, 238, 255, 255}, C_DIM{169, 156, 196, 255}, C_ACCENT{204, 119, 255, 255},
-    C_PANEL{30, 20, 60, 238}, C_HILITE{150, 90, 220, 235};
+static const SDL_Color C_TEXT{244, 238, 255, 255}, C_DIM{169, 156, 196, 255}, C_ACCENT{204, 119, 255, 255};
 
 // --- rewind ----------------------------------------------------------------------------------
 // Recent moments, compressed, in a ring of about 48 MB. Hold ZL to go back.
@@ -1768,13 +1769,197 @@ static void drawGame() {
     }
 }
 
+static void textRight(TTF_Font* f, const std::string& s, int right, int y, SDL_Color c) {
+    int w = 0, h = 0;
+    if (f) TTF_SizeUTF8(f, s.c_str(), &w, &h);
+    text(f, s, right - w, y, c);
+}
+
+static void textClipped(TTF_Font* f, std::string s, int x, int y, int maxW, SDL_Color c) {
+    int w = 0, h = 0;
+    if (!f) return;
+    TTF_SizeUTF8(f, s.c_str(), &w, &h);
+    if (w > maxW) {
+        while (s.size() > 4 && w > maxW) {
+            s.pop_back();
+            while (!s.empty() && ((unsigned char)s.back() & 0xC0) == 0x80) s.pop_back();  // whole UTF-8 chars
+            TTF_SizeUTF8(f, (s + "...").c_str(), &w, &h);
+        }
+        s += "...";
+    }
+    text(f, s, x, y, c);
+}
+
+// --- the menus' look -------------------------------------------------------------------------
+// The same as lumrift.com: a dark panel with a few stars, Unbounded headings, a purple button for the
+// chosen row. Every menu is a panel on the left, so the game stays in view beside it.
+static const SDL_Color C_BG{7, 6, 13, 246}, C_CARD{21, 18, 31, 255}, C_LINE{42, 37, 64, 255}, C_INK{18, 8, 31, 255};
+
+static SDL_Texture* maskTexture(const std::vector<uint8_t>& a, int n) {  // white, with this alpha
+    std::vector<uint32_t> px(a.size());
+    for (size_t i = 0; i < a.size(); i++) px[i] = 0xFFFFFFu | (uint32_t)a[i] << 24;
+    SDL_Texture* t = SDL_CreateTexture(P.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, n, n);
+    if (!t) return nullptr;
+    SDL_UpdateTexture(t, nullptr, px.data(), n * 4);
+    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+    return t;
+}
+
+// A rectangle with smooth round corners: a circle cut into quarters, and straight pieces between them.
+static void roundFill(int x, int y, int w, int h, int r, SDL_Color c) {
+    const int n = 64;
+    static SDL_Texture* disc = nullptr;
+    if (!disc) {
+        std::vector<uint8_t> a((size_t)n * n);
+        for (int i = 0; i < n * n; i++) {
+            float dx = i % n + .5f - n / 2, dy = i / n + .5f - n / 2;
+            a[i] = (uint8_t)(255 * std::clamp(n / 2 - sqrtf(dx * dx + dy * dy) + .5f, 0.f, 1.f));
+        }
+        disc = maskTexture(a, n);
+    }
+    r = std::min(r, std::min(w, h) / 2);
+    if (!disc || r < 1) return fill(x, y, w, h, c);
+    SDL_SetTextureColorMod(disc, c.r, c.g, c.b);
+    SDL_SetTextureAlphaMod(disc, c.a);
+    for (int i = 0; i < 4; i++) {
+        SDL_Rect s{i % 2 * n / 2, i / 2 * n / 2, n / 2, n / 2}, d{i % 2 ? x + w - r : x, i / 2 ? y + h - r : y, r, r};
+        SDL_RenderCopy(P.ren, disc, &s, &d);
+    }
+    if (w > 2 * r) fill(x + r, y, w - 2 * r, h, c);
+    if (h > 2 * r) {
+        fill(x, y + r, r, h - 2 * r, c);
+        fill(x + w - r, y + r, r, h - 2 * r, c);
+    }
+}
+
+static void card(int x, int y, int w, int h, int r, SDL_Color in, SDL_Color line) {
+    roundFill(x, y, w, h, r, line);
+    roundFill(x + 1, y + 1, w - 2, h - 2, r - 1, in);
+}
+
+// Lumrift's star.
+static void drawStar(int x, int y, int size) {
+    static SDL_Texture* t = nullptr;
+    const int n = 96;
+    if (!t) {
+        std::vector<uint32_t> px((size_t)n * n);
+        for (int py = 0; py < n; py++)
+            for (int qx = 0; qx < n; qx++) {
+                float r = 0, g = 0, b = 0;
+                int hit = 0;
+                for (int s = 0; s < 16; s++) {
+                    float u = fabsf((qx + (s % 4 + .5f) / 4) / n * 100 - 50), v = fabsf((py + (s / 4 + .5f) / 4) / n * 100 - 50);
+                    float d = sqrtf(u * u + v * v), k = (float)(qx + py) / (2 * n);
+                    // Inside the point: below the line from (0,49) to (9,9), or the one from (9,9) to (49,0).
+                    bool in = (u <= 9 && v <= 49 - u * 40 / 9) || (v <= 9 && u <= 49 - v * 40 / 9);
+                    if (!in && d > 8) continue;
+                    hit++;
+                    if (d <= 5.4f) { r += 22; g += 13; b += 40; }
+                    else if (d <= 8) { r += 244; g += 238; b += 255; }
+                    else { r += 224 - 70 * k; g += 163 - 65 * k; b += 255; }
+                }
+                if (hit) px[(size_t)py * n + qx] = (uint32_t)(hit * 255 / 16) << 24 | (uint32_t)(r / hit) << 16 | (uint32_t)(g / hit) << 8 | (uint32_t)(b / hit);
+            }
+        t = SDL_CreateTexture(P.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, n, n);
+        if (!t) return;
+        SDL_UpdateTexture(t, nullptr, px.data(), n * 4);
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+    }
+    SDL_Rect d{x, y, size, size};
+    SDL_RenderCopy(P.ren, t, nullptr, &d);
+}
+
+static int textW(TTF_Font* f, const std::string& s) {
+    int w = 0;
+    if (f) TTF_SizeUTF8(f, s.c_str(), &w, nullptr);
+    return w;
+}
+
+// Where text has to start for its capitals to be centred on cy, whatever font is in use.
+static int midY(TTF_Font* f, int cy) {
+    int top = 0;
+    if (!f) return cy;
+    TTF_GlyphMetrics(f, 'H', nullptr, nullptr, nullptr, &top, nullptr);
+    return cy - TTF_FontAscent(f) + top / 2;
+}
+
+static const int PAD = 28, TOP = 116, FOOT = 664;  // of a panel: its margin, where rows start, the middle of the hints
+
+// The panel and its heading. w is its width; k slides it in (0 to 1).
+static void panel(int w, std::string title, const std::string& sub, float k = 1) {
+    fill(0, 0, W, H, {7, 6, 13, (Uint8)(90 * k)});
+    const int x = (int)(-w * (1 - k));
+    fill(x, 0, w, H, C_BG);
+    if (w < W) fill(x + w, 0, 1, H, C_LINE);
+    uint32_t s = 7;
+    for (int i = 0; i < 44; i++) {  // the stars: the same few every time
+        s = s * 1103515245u + 12345u;
+        int sx = (int)((s >> 16) % (unsigned)w), sy = (int)((s >> 5) % H), d = i % 5 ? 1 : 2;
+        fill(x + sx, sy, d, d, {244, 238, 255, (Uint8)(40 + (s >> 24) % 90)});
+    }
+    drawStar(x + PAD, 28, 44);
+    TTF_Font* f = P.headFont;
+    if (textW(f, title) > w - PAD * 2 - 58) f = P.headSmall;
+    textClipped(f, title, x + PAD + 58, midY(f, sub.empty() ? 50 : 41), w - PAD * 2 - 58, C_TEXT);
+    if (!sub.empty()) textClipped(P.small, sub, x + PAD + 58, midY(P.small, 71), w - PAD * 2 - 58, C_DIM);
+}
+
+// One row: a purple button when it's the chosen one. y is its top. Returns the colour its text should be.
+static SDL_Color rowBack(int x, int y, int w, int h, bool on) {
+    if (on) roundFill(x + PAD - 12, y, w - PAD * 2 + 24, h, 9, C_ACCENT);
+    return on ? C_INK : C_TEXT;
+}
+static void row(int x, int y, int w, int h, bool on, const std::string& label, const std::string& value = "", bool strong = false) {
+    SDL_Color c = rowBack(x, y, w, h, on);
+    int ty = midY(P.ui, y + h / 2), vw = value.empty() ? 0 : textW(P.ui, value) + 20;
+    textClipped(P.ui, label, x + PAD + 6, ty, w - PAD * 2 - 12 - std::min(vw, w * 2 / 3), c);
+    if (!value.empty()) textRight(P.ui, value, x + w - PAD - 6, ty, on ? C_INK : strong ? C_TEXT : C_DIM);
+}
+
+// Which buttons do what, along the bottom of the panel: {"A", "Select"}, ...
+static void hints(std::initializer_list<std::pair<const char*, const char*>> list, int x = 0) {
+    x += PAD;
+    for (auto& h : list) {
+        int bw = std::max(30, textW(P.small, h.first) + 18);
+        card(x, FOOT - 15, bw, 30, 15, C_CARD, C_LINE);
+        text(P.small, h.first, x + bw / 2, midY(P.small, FOOT), C_TEXT, true);
+        text(P.small, h.second, x + bw + 9, midY(P.small, FOOT), C_DIM);
+        x += bw + 9 + textW(P.small, h.second) + 24;
+    }
+}
+
+// How far down a long list is.
+static void scrollBar(int w, int y, int h, int scroll, int rows, int n) {
+    if (n <= rows) return;
+    int bh = std::max(30, h * rows / n);
+    roundFill(w - 9, y, 4, h, 2, C_CARD);
+    roundFill(w - 9, y + (h - bh) * scroll / (n - rows), 4, bh, 2, C_DIM);
+}
+
+// "Conker's Bad Fur Day (USA)" -> the name, and what's in the brackets.
+static std::string gameTitle(std::string* tags = nullptr) {
+    std::string s = P.gameBase, t;
+    size_t cut = s.find_first_of("([", 1);
+    if (cut != std::string::npos && cut > 1) {
+        for (size_t i = cut; i < s.size(); i++) {
+            char c = s[i];
+            if (c == '(' || c == '[') { if (!t.empty()) t += ", "; }
+            else if (c != ')' && c != ']' && !(c == ' ' && (i + 1 == s.size() || s[i + 1] == '(' || s[i + 1] == '['))) t += c;
+        }
+        s.resize(cut);
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+    }
+    if (tags) *tags = t;
+    return s;
+}
+
 static void drawToast() {
     if (!P.toast[0] || SDL_GetTicks() > P.toastUntil) return;
-    int w = 0, h = 0;
-    TTF_SizeUTF8(P.font, P.toast, &w, &h);
-    fill(W / 2 - w / 2 - 20, H - 90, w + 40, h + 16, C_PANEL);
-    fill(W / 2 - w / 2 - 20, H - 90, w + 40, 3, C_ACCENT);
-    text(P.font, P.toast, W / 2, H - 82, {255, 255, 255, 255}, true);
+    int w = textW(P.ui, P.toast) + 48;
+    card(W / 2 - w / 2, H - 92, w, 52, 10, C_CARD, C_ACCENT);
+    text(P.ui, P.toast, W / 2, midY(P.ui, H - 66), C_TEXT, true);
 }
 
 // --- light guns: aiming ---------------------------------------------------------------------
@@ -2040,10 +2225,8 @@ static void drawFps() {  // through SDL
     if (!G.fps || !g_fpsShown) return;
     char t[16];
     snprintf(t, sizeof t, "%d fps", g_fpsShown);
-    int w = 0, h = 0;
-    TTF_SizeUTF8(P.font, t, &w, &h);
-    fill(14, 14, w + 24, h + 12, C_PANEL);
-    text(P.font, t, 26, 20, C_ACCENT);
+    card(14, 14, textW(P.ui, t) + 28, 42, 9, C_CARD, C_LINE);
+    text(P.ui, t, 28, midY(P.ui, 35), C_ACCENT);
 }
 
 // The light gun's crosshair, through SDL.
@@ -2191,46 +2374,10 @@ static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
     return held;
 }
 
-// Lumrift's look: deep purple panel with an accent line on top, the game and emulator names,
-// a purple highlight, values on the right and the button hints underneath.
-
-static void textRight(TTF_Font* f, const std::string& s, int right, int y, SDL_Color c) {
-    int w = 0, h = 0;
-    if (f) TTF_SizeUTF8(f, s.c_str(), &w, &h);
-    text(f, s, right - w, y, c);
-}
-
-static void textClipped(TTF_Font* f, std::string s, int x, int y, int maxW, SDL_Color c) {
-    int w = 0, h = 0;
-    if (!f) return;
-    TTF_SizeUTF8(f, s.c_str(), &w, &h);
-    if (w > maxW) {
-        while (s.size() > 4 && w > maxW) {
-            s.pop_back();
-            while (!s.empty() && ((unsigned char)s.back() & 0xC0) == 0x80) s.pop_back();  // whole UTF-8 chars
-            TTF_SizeUTF8(f, (s + "...").c_str(), &w, &h);
-        }
-        s += "...";
-    }
-    text(f, s, x, y, c);
-}
-
-// The bar behind the chosen row, centred on its capitals whatever font is in use. y is where the row's text starts.
-static void rowBar(int px, int y, int pw, int h) {
-    int top = 0;
-    TTF_GlyphMetrics(P.font, 'H', nullptr, nullptr, nullptr, &top, nullptr);
-    fill(px + 30, y + TTF_FontAscent(P.font) - top / 2 - h / 2, pw - 60, h, C_HILITE);
-}
-
-static void drawPanel(int px, int py, int pw, int ph) {
-    fill(px, py, pw, ph, C_PANEL);
-    fill(px, py, pw, 5, C_ACCENT);
-}
-
 // Cheat list: A turns a code on or off, B goes back.
 static void cheatMenu() {
     int sel = 0, scroll = 0;
-    const int rows = 8, rowH = 54;
+    const int rows = 10, rowH = 52, pw = 760;
     while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
@@ -2249,20 +2396,15 @@ static void cheatMenu() {
         if (sel >= scroll + rows) scroll = sel - rows + 1;
 
         drawGame();
-        fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, ph = 150 + rows * rowH + 10, py = (H - ph) / 2 - 20;
-        drawPanel(px, py, pw, ph);
-        text(P.bigFont, "Cheats & GameShark", px + 44, py + 28, C_TEXT);
         int on = 0;
         for (auto& c : CHEATS) on += c.on;
-        text(P.font, n ? std::to_string(n) + " codes, " + std::to_string(on) + " on" : "No codes for this game", px + 46, py + 82, C_DIM);
+        panel(pw, "Cheats & GameShark", n ? std::to_string(n) + " codes, " + std::to_string(on) + " on" : "No codes for this game");
         for (int r = 0; r < rows && scroll + r < n; r++) {
-            int i = scroll + r, y = py + 132 + r * rowH;
-            if (i == sel) rowBar(px, y, pw, rowH - 6);
-            textClipped(P.font, CHEATS[i].desc.empty() ? CHEATS[i].code : CHEATS[i].desc, px + 48, y + 2, pw - 230, C_TEXT);
-            textRight(P.font, CHEATS[i].on ? "On" : "Off", px + pw - 50, y + 2, CHEATS[i].on ? C_TEXT : C_DIM);
+            int i = scroll + r;
+            row(0, TOP + r * rowH, pw, rowH - 4, i == sel, CHEATS[i].desc.empty() ? CHEATS[i].code : CHEATS[i].desc, CHEATS[i].on ? "On" : "Off", CHEATS[i].on);
         }
-        text(P.font, "A  On/off       B  Back       L R  Page", W / 2, py + ph + 18, C_TEXT, true);
+        scrollBar(pw, TOP, rows * rowH - 4, scroll, rows, n);
+        hints({{"A", "On/off"}, {"B", "Back"}, {"L R", "Page"}});
         SDL_RenderPresent(P.ren);
     }
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
@@ -2281,18 +2423,12 @@ static void drawBanner() {
     }
     float in = std::min(1.f, (now - BANNER.start) / 250.f), out = std::min(1.f, (BANNER.until - now) / 250.f);
     float k = std::min(in, out);
-    int tw = 0, th = 0, dw = 0, dh = 0;
-    TTF_SizeUTF8(P.font, BANNER.title.c_str(), &tw, &th);
-    if (!BANNER.detail.empty()) TTF_SizeUTF8(P.font, BANNER.detail.c_str(), &dw, &dh);
-    int w = std::min(W - 120, std::max(tw, dw) + 120), h = BANNER.detail.empty() ? 64 : 100;
+    int w = std::min(W - 120, std::max(textW(P.ui, BANNER.title), textW(P.small, BANNER.detail)) + 116), h = BANNER.detail.empty() ? 60 : 84;
     int x = W / 2 - w / 2, y = (int)(-h + (h + 24) * k);
-    fill(x, y, w, h, C_PANEL);
-    fill(x, y, w, 4, BANNER.big ? C_ACCENT : C_DIM);
-    // a small trophy-like star on the left
-    fill(x + 30, y + h / 2 - 12, 24, 24, BANNER.big ? C_ACCENT : C_DIM);
-    fill(x + 36, y + h / 2 - 6, 12, 12, C_PANEL);
-    textClipped(P.font, BANNER.title, x + 76, y + 14, w - 100, C_TEXT);
-    if (!BANNER.detail.empty()) textClipped(P.font, BANNER.detail, x + 76, y + 54, w - 100, C_DIM);
+    card(x, y, w, h, 12, C_CARD, BANNER.big ? C_ACCENT : C_LINE);
+    drawStar(x + 20, y + h / 2 - 22, 44);
+    textClipped(P.ui, BANNER.title, x + 80, midY(P.ui, y + (BANNER.detail.empty() ? h / 2 : 30)), w - 100, C_TEXT);
+    if (!BANNER.detail.empty()) textClipped(P.small, BANNER.detail, x + 80, midY(P.small, y + 58), w - 100, C_DIM);
 }
 
 // Something SDL has to draw over the game this frame (a message or an achievement), or a look
@@ -2305,7 +2441,7 @@ static bool overlayWanted() {
 static void achievementsMenu() {
     std::vector<ra::Entry> list = ra::list();
     int sel = 0, scroll = 0;
-    const int rows = 7, rowH = 66;
+    const int rows = 7, rowH = 74, pw = 760;
     while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
@@ -2320,22 +2456,26 @@ static void achievementsMenu() {
         ra::idle();
 
         drawGame();
-        fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, ph = 150 + rows * rowH + 10, py = (H - ph) / 2 - 20;
-        drawPanel(px, py, pw, ph);
-        text(P.bigFont, "Achievements", px + 44, py + 28, C_TEXT);
-        text(P.font, ra::summary() + " unlocked  ·  RetroAchievements (softcore)", px + 46, py + 82, C_DIM);
+        panel(pw, "Achievements", ra::summary() + " unlocked  \xc2\xb7  RetroAchievements (softcore)");
         for (int r = 0; r < rows && scroll + r < n; r++) {
-            int i = scroll + r, y = py + 132 + r * rowH;
+            int i = scroll + r, y = TOP + r * rowH;
             const ra::Entry& e = list[i];
-            if (i == sel) fill(px + 30, y - 6, pw - 60, rowH - 6, C_HILITE);
-            fill(px + 48, y + 8, 18, 18, e.unlocked ? C_ACCENT : C_DIM);
-            if (!e.unlocked) fill(px + 52, y + 12, 10, 10, i == sel ? C_HILITE : C_PANEL);
-            textClipped(P.font, e.title, px + 82, y - 2, pw - 260, e.unlocked ? C_TEXT : C_DIM);
-            textClipped(P.font, e.description, px + 82, y + 28, pw - 140, C_DIM);
-            textRight(P.font, std::to_string(e.points), px + pw - 50, y - 2, e.unlocked ? C_TEXT : C_DIM);
+            const bool on = i == sel;
+            SDL_Color c = rowBack(0, y, pw, rowH - 4, on);
+            if (e.unlocked) {
+                if (on) roundFill(PAD - 2, y + 15, 40, 40, 20, C_INK);  // the star is purple too
+                drawStar(PAD, y + 17, 36);
+            }
+            else {  // not yet: an empty ring
+                roundFill(PAD + 7, y + 24, 22, 22, 11, on ? C_INK : C_DIM);
+                roundFill(PAD + 9, y + 26, 18, 18, 9, on ? C_ACCENT : C_BG);
+            }
+            textClipped(P.ui, e.title, PAD + 50, midY(P.ui, y + 24), pw - 210, on || e.unlocked ? c : C_DIM);
+            textClipped(P.small, e.description, PAD + 50, midY(P.small, y + 51), pw - 130, on ? C_INK : C_DIM);
+            textRight(P.ui, std::to_string(e.points), pw - PAD - 6, midY(P.ui, y + 24), on || e.unlocked ? c : C_DIM);
         }
-        text(P.font, "B  Back       L R  Page", W / 2, py + ph + 18, C_TEXT, true);
+        scrollBar(pw, TOP, rows * rowH - 4, scroll, rows, n);
+        hints({{"B", "Back"}, {"L R", "Page"}});
         SDL_RenderPresent(P.ren);
     }
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
@@ -2397,12 +2537,10 @@ static void captureButton(int r, const std::string& name) {
                 return;
             }
         drawGame();
-        fill(0, 0, W, H, {8, 4, 20, 150});
-        const int pw = 760, ph = 220, px = (W - pw) / 2, py = (H - ph) / 2;
-        drawPanel(px, py, pw, ph);
-        text(P.bigFont, "Press a button", px + 44, py + 30, C_TEXT);
-        textClipped(P.font, "for " + name + "  (" + std::to_string((until - SDL_GetTicks()) / 1000 + 1) + ")", px + 46, py + 96, pw - 90, C_DIM);
-        text(P.font, "Wait to keep it as it was", px + 46, py + 146, C_DIM);
+        panel(760, "Press a button", "for " + name);
+        int left = (int)((until - SDL_GetTicks()) / 1000 + 1);
+        text(P.headFont, std::to_string(std::clamp(left, 1, 5)), PAD + 6, TOP + 20, C_ACCENT);
+        text(P.ui, "Wait to keep it as it was.", PAD + 6, TOP + 76, C_DIM);
         SDL_RenderPresent(P.ren);
 #ifdef COMET_PC
         SDL_Delay(8);
@@ -2426,19 +2564,12 @@ static void playerOrderMenu() {
             names = pcPadNames();
         }
         drawGame();
-        fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, ph = 420, py = (H - ph) / 2 - 20;
-        drawPanel(px, py, pw, ph);
-        text(P.bigFont, "Player order", px + 44, py + 28, C_TEXT);
-        text(P.font, "Player " + std::to_string(next + 1) + ": press the bottom button (Xbox A) on its controller", px + 46, py + 82, C_DIM);
-        for (int i = 0; i < 4; i++) {
-            int y = py + 140 + i * 56;
-            if (i == next) rowBar(px, y, pw, 48);
-            text(P.font, "Player " + std::to_string(i + 1), px + 48, y + 2, C_TEXT);
-            textRight(P.font, i < (int)names.size() && !names[i].empty() ? names[i] : (i == 0 ? "Keyboard" : "None"), px + pw - 50, y + 2,
-                      i < next ? C_TEXT : C_DIM);
-        }
-        text(P.font, "B  Done", W / 2, py + ph + 18, C_TEXT, true);
+        const int pw = 760;
+        panel(pw, "Player order", "Player " + std::to_string(next + 1) + ": press the bottom button (Xbox A) on its controller");
+        for (int i = 0; i < 4; i++)
+            row(0, TOP + i * 56, pw, 52, i == next, "Player " + std::to_string(i + 1),
+                i < (int)names.size() && !names[i].empty() ? names[i] : (i == 0 ? "Keyboard" : "None"), i < next);
+        hints({{"B", "Done"}});
         SDL_RenderPresent(P.ren);
     }
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
@@ -2517,38 +2648,31 @@ static void phoneMenu(bool pics = false) {
         readButtons(&down);
         if (down & (HidNpadButton_B | HidNpadButton_A)) break;
         drawGame();
-        fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, ph = 520, py = (H - ph) / 2 - 20;
-        drawPanel(px, py, pw, ph);
-        text(P.bigFont, pics ? "Picture saved" : "Phone as a controller", px + 44, py + 28, C_TEXT);
+        const int pw = 820, x = PAD + 6;
+        panel(pw, pics ? "Picture saved" : "Phone as a controller", "");
+        auto line = [&](TTF_Font* f, int y, const std::string& t, SDL_Color c, int w) { textClipped(f, t, x, midY(f, y), w, c); };
         if (!ok) {
-            text(P.font, err, px + 46, py + 100, C_DIM);
+            line(P.ui, TOP + 30, err, C_DIM, pw - x * 2);
         } else {
-            const int cell = std::max(4, 340 / std::max(1, qr.size + 8)), qs = (qr.size + 8) * cell, qx = px + pw - qs - 50, qy = py + 110;
-            fill(qx, qy, qs, qs, {255, 255, 255, 255});
+            const int cell = std::max(4, 340 / std::max(1, qr.size + 8)), qs = (qr.size + 8) * cell, qx = pw - qs - PAD, qy = TOP + 6;
+            roundFill(qx, qy, qs, qs, 12, {255, 255, 255, 255});
             for (int y = 0; y < qr.size; y++)
-                for (int x = 0; x < qr.size; x++)
-                    if (qr.at(x, y)) fill(qx + (x + 4) * cell, qy + (y + 4) * cell, cell, cell, {0, 0, 0, 255});
-            const int tw = pw - qs - 140;
+                for (int c = 0; c < qr.size; c++)
+                    if (qr.at(c, y)) fill(qx + (c + 4) * cell, qy + (y + 4) * cell, cell, cell, {0, 0, 0, 255});
+            const int tw = pw - qs - PAD * 2 - 30, n = phonepad::phones();
+            line(P.ui, TOP + 30, "1. Phone on the same Wi-Fi", C_TEXT, tw);
+            line(P.ui, TOP + 78, "2. Scan the code", C_TEXT, tw);
+            line(P.ui, TOP + 126, pics ? "3. Tap and hold to save it" : "3. Turn it sideways to play", C_TEXT, tw);
+            line(P.small, TOP + 190, url, C_DIM, tw);
             if (pics) {
-                textClipped(P.font, "1. Phone on the same Wi-Fi.", px + 46, py + 110, tw, C_TEXT);
-                textClipped(P.font, "2. Scan the code.", px + 46, py + 160, tw, C_TEXT);
-                textClipped(P.font, "3. Tap and hold to save it.", px + 46, py + 210, tw, C_TEXT);
-                textClipped(P.font, url, px + 46, py + 290, tw, C_DIM);
-                textClipped(P.font, "Your last 12 pictures are there.", px + 46, py + 340, tw, C_DIM);
-                textClipped(P.font, "Also saved on this device.", px + 46, py + 390, tw, C_DIM);
+                line(P.small, TOP + 222, "Your last 12 pictures are there.", C_DIM, tw);
+                line(P.small, TOP + 254, "Also saved on this device.", C_DIM, tw);
             } else {
-            textClipped(P.font, "1. Phone on the same Wi-Fi.", px + 46, py + 110, tw, C_TEXT);
-            textClipped(P.font, "2. Scan the code.", px + 46, py + 160, tw, C_TEXT);
-            textClipped(P.font, "3. Turn it sideways to play.", px + 46, py + 210, tw, C_TEXT);
-            textClipped(P.font, url, px + 46, py + 290, tw, C_DIM);
-            int n = phonepad::phones();
-            text(P.font, n ? std::to_string(n) + (n == 1 ? " phone connected" : " phones connected") : "Waiting for a phone...",
-                 px + 46, py + 340, n ? C_ACCENT : C_DIM);
-            textClipped(P.font, "Up to 3 phones: players 2 to 4.", px + 46, py + 390, tw, C_DIM);
+                line(P.small, TOP + 222, "Up to 3 phones: players 2 to 4.", C_DIM, tw);
+                line(P.ui, TOP + 280, n ? std::to_string(n) + (n == 1 ? " phone connected" : " phones connected") : "Waiting for a phone...", n ? C_ACCENT : C_DIM, tw);
             }
         }
-        text(P.font, "B  Back", W / 2, py + ph + 18, C_TEXT, true);
+        hints({{"B", "Back"}});
         SDL_RenderPresent(P.ren);
     }
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
@@ -2558,7 +2682,7 @@ static void phoneMenu(bool pics = false) {
 static void controlsMenu() {
     enum { C_SWAP, C_SCOPE, C_PLAYERS, C_PHONE, C_RESET, C_FIRST };
     int sel = 0, scroll = 0;
-    const int rows = 9, rowH = 50;
+    const int rows = 10, rowH = 52, pw = 760;
     bool dirty = false;
     while (appletMainLoop()) {
         uint64_t down;
@@ -2604,15 +2728,10 @@ static void controlsMenu() {
         if (sel >= scroll + rows) scroll = sel - rows + 1;
 
         drawGame();
-        fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, ph = 150 + rows * rowH + 10, py = (H - ph) / 2 - 20;
-        drawPanel(px, py, pw, ph);
-        text(P.bigFont, "Controls", px + 44, py + 28, C_TEXT);
-        text(P.font, RM.game ? "This game's own button layout" : std::string("Button layout for every ") +
-                     (P.sys.library_name ? P.sys.library_name : COMET_CORE) + " game", px + 46, py + 82, C_DIM);
-        for (int row = 0; row < rows && scroll + row < n; row++) {
-            int i = scroll + row, y = py + 132 + row * rowH;
-            if (i == sel) rowBar(px, y, pw, rowH - 6);
+        panel(pw, "Controls", RM.game ? "This game's own button layout" : std::string("Button layout for every ") +
+                     (P.sys.library_name ? P.sys.library_name : COMET_CORE) + " game");
+        for (int r = 0; r < rows && scroll + r < n; r++) {
+            int i = scroll + r;
             std::string label, val;
             if (i == C_SWAP) { label = "Swap A and B"; val = G.swapAB ? "On" : "Off"; }
             else if (i == C_SCOPE) { label = "Layout is for"; val = RM.game ? "This game only" : "All games of this system"; }
@@ -2624,15 +2743,15 @@ static void controlsMenu() {
             }
             else if (i == C_RESET) { label = "Default buttons"; val = ""; }
             else {
-                int r = i - C_FIRST;
-                label = g_buttonNames[r].empty() ? RETRO_NAMES[r] : g_buttonNames[r];
-                val = physName(RM.src[r] == 0xff ? -1 : RM.src[r]) + ((RM.turbo & (1u << r)) ? "  (turbo)" : "");
+                int b = i - C_FIRST;
+                label = g_buttonNames[b].empty() ? RETRO_NAMES[b] : g_buttonNames[b];
+                val = physName(RM.src[b] == 0xff ? -1 : RM.src[b]) + ((RM.turbo & (1u << b)) ? "  (turbo)" : "");
             }
-            textClipped(P.font, label, px + 48, y + 2, pw / 2 - 40, C_TEXT);
-            textRight(P.font, val, px + pw - 50, y + 2, i >= C_FIRST || i == sel ? C_TEXT : C_DIM);
+            row(0, TOP + r * rowH, pw, rowH - 4, i == sel, label, val, i >= C_FIRST);
         }
-        text(P.font, sel >= C_FIRST ? "A  Change       X  Turbo       Y  None       B  Back" : "A  Select       B  Back",
-             W / 2, py + ph + 18, C_TEXT, true);
+        scrollBar(pw, TOP, rows * rowH - 4, scroll, rows, n);
+        if (sel >= C_FIRST) hints({{"A", "Change"}, {"X", "Turbo"}, {"Y", "None"}, {"B", "Back"}});
+        else hints({{"A", "Select"}, {"B", "Back"}});
         drawToast();
         SDL_RenderPresent(P.ren);
     }
@@ -2693,13 +2812,10 @@ static bool timeMachineMenu() {
         }
         shown += ((float)sel - shown) * 0.25f;
         drawGame();
-        fill(0, 0, W, H, {8, 4, 20, 150});
-        const int px = 60, pw = W - 120, ph = 520, py = (H - ph) / 2 - 20;
-        drawPanel(px, py, pw, ph);
-        text(P.bigFont, "Time machine", px + 44, py + 28, C_TEXT);
-        textRight(P.font, G.timeMachine ? "On" : "Off for this game", px + pw - 44, py + 38, C_DIM);
+        const int px = 0, pw = W, py = 80;
+        panel(W, "Time machine", G.timeMachine ? "A save point every 10 minutes you play" : "Off for this game");
         if (!n) {
-            text(P.font, G.timeMachine ? "Nothing here yet. Lumrift keeps a save point every 10 minutes you play." : "Turn it on to keep a save point every 10 minutes you play.",
+            text(P.ui, G.timeMachine ? "Nothing here yet. The first save point comes after 10 minutes." : "Turn it on to keep a save point every 10 minutes you play.",
                  W / 2, py + 240, C_DIM, true);
         } else {
             SDL_Rect clip{px, py + 90, pw, 340};
@@ -2710,25 +2826,26 @@ static bool timeMachineMenu() {
                     float off = (float)i - shown, k = std::max(0.f, 1.f - std::min(1.f, fabsf(off)));
                     int w = (int)(300 + 148 * k), h = w * 9 / 16, x = (int)(W / 2 + off * 340 + (off > 0 ? 1 : -1) * std::min(1.f, fabsf(off)) * 60) - w / 2, y = py + 245 - h / 2;
                     if (x > px + pw || x + w < px) continue;
-                    if (i == sel) fill(x - 5, y - 5, w + 10, h + 10, C_ACCENT);
+                    if (i == sel) roundFill(x - 5, y - 5, w + 10, h + 10, 9, C_ACCENT);
                     fill(x, y, w, h, {20, 12, 34, 255});
                     SDL_Rect r{x, y, w, h};
                     if (pics[i]) {
                         SDL_SetTextureColorMod(pics[i], (Uint8)(120 + 135 * k), (Uint8)(120 + 135 * k), (Uint8)(120 + 135 * k));
                         SDL_RenderCopy(P.ren, pics[i], nullptr, &r);
-                    } else text(P.font, "No picture", x + w / 2, y + h / 2 - 16, C_DIM, true);
+                    } else text(P.small, "No picture", x + w / 2, midY(P.small, y + h / 2), C_DIM, true);
                 }
             SDL_RenderSetClipRect(P.ren, nullptr);
-            text(P.font, agoText(v[sel].at), W / 2, py + 392, C_TEXT, true);
+            text(P.ui, agoText(v[sel].at), W / 2, py + 392, C_TEXT, true);
             const int tw = std::min(pw - 160, n * 60);  // the line underneath
-            fill(W / 2 - tw / 2, py + 462, tw, 2, C_DIM);
+            fill(W / 2 - tw / 2, py + 462, tw, 2, C_LINE);
             for (int i = 0; i < n; i++) {
                 int x = n > 1 ? W / 2 - tw / 2 + tw * i / (n - 1) : W / 2;
                 int d = i == sel ? 16 : 8;
-                fill(x - d / 2, py + 463 - d / 2, d, d, i == sel ? C_ACCENT : C_DIM);
+                roundFill(x - d / 2, py + 463 - d / 2, d, d, d / 2, i == sel ? C_ACCENT : C_DIM);
             }
         }
-        text(P.font, std::string(n ? "A  Go back to here       " : "") + (G.timeMachine ? "Y  Turn off" : "Y  Turn on") + "       B  Back", W / 2, py + ph + 18, C_TEXT, true);
+        if (n) hints({{"A", "Go back to here"}, {"Y", G.timeMachine ? "Turn off" : "Turn on"}, {"B", "Back"}});
+        else hints({{"Y", G.timeMachine ? "Turn off" : "Turn on"}, {"B", "Back"}});
         SDL_RenderPresent(P.ren);
     }
     for (SDL_Texture* t : pics) if (t) SDL_DestroyTexture(t);
@@ -2741,7 +2858,7 @@ static bool timeMachineMenu() {
 static bool reportMenu() {
     static const char* KINDS[][2] = {{"sound", "Sound crackles or is missing"}, {"slow", "Slow or stuttering"}, {"picture", "Wrong or missing graphics"},
                                      {"stuck", "Frozen or stuck"}, {"controls", "Buttons don't do what they should"}, {"saves", "Saves don't work"}, {"other", "Something else"}};
-    const int n = (int)(sizeof KINDS / sizeof KINDS[0]), rowH = 48;
+    const int n = (int)(sizeof KINDS / sizeof KINDS[0]), rowH = 52;
     int sel = 0;
     bool sent = false;
     while (appletMainLoop()) {
@@ -2768,61 +2885,43 @@ static bool reportMenu() {
             break;
         }
         drawGame();
-        fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, ph = 216 + n * rowH, py = (H - ph) / 2 - 20;
-        drawPanel(px, py, pw, ph);
-        text(P.bigFont, "Report a problem", px + 44, py + 28, C_TEXT);
-        text(P.font, "What's wrong with this game?", px + 46, py + 82, C_DIM);
-        for (int i = 0; i < n; i++) {
-            int y = py + 126 + i * rowH;
-            if (i == sel) rowBar(px, y, pw, rowH - 6);
-            text(P.font, KINDS[i][1], px + 48, y, C_TEXT);
-        }
-        text(P.font, "Sends the game's name, your choice and Comet's log.", W / 2, py + ph - 84, C_DIM, true);
-        text(P.font, "Not your name or your account.", W / 2, py + ph - 48, C_DIM, true);
-        text(P.font, "A  Send       B  Back", W / 2, py + ph + 18, C_TEXT, true);
+        const int pw = 760;
+        panel(pw, "Report a problem", "What's wrong with this game?");
+        for (int i = 0; i < n; i++) row(0, TOP + i * rowH, pw, rowH - 4, i == sel, KINDS[i][1]);
+        text(P.small, "Sends the game's name, your choice and Comet's log.", PAD + 6, TOP + n * rowH + 24, C_DIM);
+        text(P.small, "Not your name or your account.", PAD + 6, TOP + n * rowH + 54, C_DIM);
+        hints({{"A", "Send"}, {"B", "Back"}});
         SDL_RenderPresent(P.ren);
     }
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
     return sent;
 }
 
-static MenuResult pauseMenu() {
-    if (P.audio) SDL_PauseAudioDevice(P.audio, 1);
-    static int slot = 0;
-    int sel = 0;
-    MenuResult result = MENU_RESUME;
-    bool open = true;
-    enum { M_RESUME, M_SAVE, M_LOAD, M_TIME, M_HOTKEYS, M_SCREEN, M_SIZE, M_FAST3D, M_FPS, M_GUN, M_CHEATS, M_ACHIEVEMENTS, M_CONTROLS, M_PICTURE, M_REPORT, M_RESET, M_QUIT, M_COUNT };
-    // The rows shown. Picture to phone is gone (it wasn't dependable); its row stays out.
+// How this game looks and plays. The panel leaves the game in view, so a change shows right away.
+static void settingsMenu() {
+    enum { S_SCREEN, S_SIZE, S_FAST3D, S_FPS, S_HOTKEYS, S_GUN, S_COUNT };
     std::vector<int> items;
-    for (int i = 0; i < M_COUNT; i++)
-        if (i != M_PICTURE && !(i == M_FAST3D && !(HW.on && HW.directOk)) && !(i == M_GUN && !GUN.device)) items.push_back(i);
-    const int nItems = (int)items.size();
-    // Wait for the menu combo to be released so it doesn't act straight away.
-    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
-    while (open && appletMainLoop()) {
+    for (int i = 0; i < S_COUNT; i++)
+        if (!(i == S_FAST3D && !(HW.on && HW.directOk)) && !(i == S_GUN && !GUN.device)) items.push_back(i);
+    const int n = (int)items.size(), pw = 560, rowH = 52;
+    int sel = 0;
+    while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
         ra::idle();
-        if (down & HidNpadButton_AnyUp) sel = (sel + nItems - 1) % nItems;
-        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % nItems;
-        const int cur = items[sel];
-        bool left = down & HidNpadButton_AnyLeft, right = down & HidNpadButton_AnyRight, a = down & HidNpadButton_A;
-        int dir = right || a ? 1 : left ? -1 : 0;
-        if (down & (HidNpadButton_B | HidNpadButton_Plus)) open = false;
-        bool changed = false;
+        if (down & HidNpadButton_B) break;
+        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
+        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        const int dir = down & (HidNpadButton_AnyRight | HidNpadButton_A) ? 1 : down & HidNpadButton_AnyLeft ? -1 : 0;
         if (dir) {
-            switch (cur) {
-                case M_SAVE: case M_LOAD: if (!a) slot = (slot + 10 + dir) % 10; break;  // Left and Right pick the slot
-                case M_HOTKEYS: G.hotkeys = !G.hotkeys; changed = true; break;
-                case M_SCREEN: G.screen = (G.screen + SCREEN_COUNT + dir) % SCREEN_COUNT; changed = true; break;
-                case M_SIZE: G.size = (G.size + SIZE_COUNT + dir) % SIZE_COUNT; changed = true; break;
-                case M_FAST3D: G.fast3d = !G.fast3d; changed = true; break;
-                case M_FPS: G.fps = !G.fps; changed = true; break;
-                case M_GUN:
+            switch (items[sel]) {
+                case S_SCREEN: G.screen = (G.screen + SCREEN_COUNT + dir) % SCREEN_COUNT; break;
+                case S_SIZE: G.size = (G.size + SIZE_COUNT + dir) % SIZE_COUNT; break;
+                case S_FAST3D: G.fast3d = !G.fast3d; break;
+                case S_FPS: G.fps = !G.fps; break;
+                case S_HOTKEYS: G.hotkeys = !G.hotkeys; break;
+                case S_GUN:
                     G.gun = !G.gun;
-                    changed = true;
                     retro_set_controller_port_device(GUN.port, G.gun ? GUN.device : P.padDevice[GUN.port]);
                     GUN.yaw = GUN.pitch = 0;
 #ifdef COMET_PC
@@ -2833,8 +2932,63 @@ static MenuResult pauseMenu() {
                     break;
                 default: break;
             }
+            saveGameSettings();
         }
-        if (changed) saveGameSettings();
+        drawGame();
+        panel(pw, "Settings", "Kept for this game");
+        const char* help = "";
+        for (int r = 0; r < n; r++) {
+            std::string label, val;
+            const char* about = "";
+            switch (items[r]) {
+                case S_SCREEN: label = "Screen"; val = SCREEN_NAMES[G.screen]; about = "Sharp pixels, a softer picture, or old TV lines."; break;
+                case S_SIZE: label = "Size"; val = SIZE_NAMES[G.size]; about = "Pixel perfect keeps every pixel the same size. Stretch fills the screen."; break;
+                case S_FAST3D: label = "3D output"; val = G.fast3d ? "Fast" : "Compatible"; about = "Try Compatible if the picture is wrong or missing."; break;
+                case S_FPS: label = "Frame rate"; val = G.fps ? "Shown" : "Hidden"; about = "Shows how fast the game is running, in the corner."; break;
+                case S_HOTKEYS: label = "Rewind and fast-forward"; val = G.hotkeys ? "On" : "Off"; about = TXT_REWIND; break;
+                case S_GUN: label = "Light gun"; val = G.gun ? "On" : "Off"; about = "For games made for a light gun."; break;
+            }
+            if (r == sel) { val = "\xe2\x80\xb9  " + val + "  \xe2\x80\xba"; help = about; }
+            row(0, TOP + r * rowH, pw, rowH - 4, r == sel, label, val);
+        }
+        // What the chosen one does, in up to three lines.
+        std::string line, word;
+        int y = TOP + n * rowH + 26;
+        for (const char* c = help;; c++) {
+            if (*c && *c != ' ') { word += *c; continue; }
+            if (!line.empty() && textW(P.small, line + " " + word) > pw - PAD * 2 - 12) { text(P.small, line, PAD + 6, y, C_DIM); y += 28; line.clear(); }
+            line += (line.empty() ? "" : " ") + word;
+            word.clear();
+            if (!*c) break;
+        }
+        text(P.small, line, PAD + 6, y, C_DIM);
+        hints({{"A", "Change"}, {"B", "Back"}});
+        drawToast();
+        SDL_RenderPresent(P.ren);
+    }
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
+}
+
+static MenuResult pauseMenu() {
+    if (P.audio) SDL_PauseAudioDevice(P.audio, 1);
+    static int slot = 0;
+    int sel = 0;
+    MenuResult result = MENU_RESUME;
+    bool open = true;
+    enum { M_RESUME, M_SAVE, M_LOAD, M_TIME, M_SETTINGS, M_CONTROLS, M_CHEATS, M_ACHIEVEMENTS, M_REPORT, M_RESET, M_QUIT, M_COUNT };
+    const Uint32 opened = SDL_GetTicks();
+    // Wait for the menu combo to be released so it doesn't act straight away.
+    while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_Plus | HidNpadButton_Minus))) SDL_Delay(10);
+    while (open && appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        ra::idle();
+        if (down & HidNpadButton_AnyUp) sel = (sel + M_COUNT - 1) % M_COUNT;
+        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % M_COUNT;
+        const int cur = sel;
+        bool left = down & HidNpadButton_AnyLeft, right = down & HidNpadButton_AnyRight, a = down & HidNpadButton_A;
+        if (down & (HidNpadButton_B | HidNpadButton_Plus)) open = false;
+        if ((cur == M_SAVE || cur == M_LOAD) && (left || right)) slot = (slot + (right ? 1 : 9)) % 10;
         if (a) {
             switch (cur) {
                 case M_RESUME: open = false; break;
@@ -2862,10 +3016,7 @@ static MenuResult pauseMenu() {
                 case M_REPORT: if (reportMenu()) open = false; break;
                 case M_CHEATS: cheatMenu(); break;
                 case M_CONTROLS: controlsMenu(); break;
-                case M_PICTURE:
-                    if (takePicture()) phoneMenu(true);
-                    else toast("Couldn't take the picture");
-                    break;
+                case M_SETTINGS: settingsMenu(); break;
                 case M_ACHIEVEMENTS:
                     if (ra::active()) achievementsMenu();
                     else toast("Sign in to RetroAchievements in Lumrift's Settings");
@@ -2886,37 +3037,32 @@ static MenuResult pauseMenu() {
         }
 
         drawGame();
-        fill(0, 0, W, H, {8, 4, 20, 110});
-        const int px = 150, pw = 980, hintH = 54;
-        // However many rows this game has, the panel and the button hints under it stay on the screen.
-        const int rowH = std::min(40, (H - 12 - hintH - 128) / nItems);
-        const int ph = 128 + nItems * rowH, py = std::max(12, (H - hintH - ph) / 2);
-        drawPanel(px, py, pw, ph);
-        textClipped(P.bigFont, P.gameBase, px + 44, py + 22, pw - 88, C_TEXT);
-        text(P.font, P.sys.library_name ? P.sys.library_name : COMET_CORE, px + 46, py + 74, C_DIM);
+        const int pw = 560, rowH = 46;
+        const float t = std::min(1.f, (SDL_GetTicks() - opened) / 140.f), k = 1 - (1 - t) * (1 - t);
+        const int x = (int)(-pw * (1 - k));
+        std::string tags, title = gameTitle(&tags), core = P.sys.library_name ? P.sys.library_name : COMET_CORE;
+        panel(pw, title, tags.empty() ? core : core + "  \xc2\xb7  " + tags, k);
         int on = 0;
         for (auto& c : CHEATS) on += c.on;
         std::string vals[M_COUNT];
-        vals[M_SAVE] = vals[M_LOAD] = "<  Slot " + std::to_string(slot) + "  >";
+        vals[M_SAVE] = vals[M_LOAD] = "Slot " + std::to_string(slot);
+        if (sel == M_SAVE || sel == M_LOAD) vals[sel] = "\xe2\x80\xb9  " + vals[sel] + "  \xe2\x80\xba";
         vals[M_TIME] = G.timeMachine ? "" : "Off";
-        vals[M_HOTKEYS] = G.hotkeys ? "On" : "Off";
-        vals[M_SCREEN] = SCREEN_NAMES[G.screen];
-        vals[M_SIZE] = SIZE_NAMES[G.size];
-        vals[M_FAST3D] = G.fast3d ? "Fast" : "Compatible";
-        vals[M_FPS] = G.fps ? "Shown" : "Hidden";
-        vals[M_GUN] = G.gun ? "On (" + GUN.name + ")" : "Off";
         vals[M_CHEATS] = CHEATS.empty() ? "None" : on ? std::to_string(on) + " on" : std::to_string(CHEATS.size());
-        vals[M_CONTROLS] = RM.game ? "This game's layout" : RM.custom ? "Custom" : G.swapAB ? "A and B swapped" : "Default";
+        vals[M_CONTROLS] = RM.game ? "This game's layout" : RM.custom ? "Custom" : G.swapAB ? "A and B swapped" : "";
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
-        const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "Time machine", TXT_REWIND,
-                                       "Screen", "Size", "3D output", "Frame rate", "Light gun", "Cheats & GameShark", "Achievements", "Controls", "Picture to phone", "Report a problem", "Reset game", "Quit to Lumrift"};
-        for (int r = 0; r < nItems; r++) {
-            int i = items[r], y = py + 112 + r * rowH;
-            if (r == sel) rowBar(px, y, pw, rowH - 2);
-            text(P.font, labels[i], px + 48, y, C_TEXT);
-            if (!vals[i].empty()) textRight(P.font, vals[i], px + pw - 50, y, C_TEXT);
+        static const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "Time machine", "Settings", "Controls", "Cheats & GameShark",
+                                              "Achievements", "Report a problem", "Reset game", "Quit to Lumrift"};
+        int y = TOP - 10;
+        for (int i = 0; i < M_COUNT; i++) {
+            if (i == M_SETTINGS || i == M_REPORT) {  // a thin line between the groups
+                fill(x + PAD - 12, y + 5, pw - PAD * 2 + 24, 1, C_LINE);
+                y += 12;
+            }
+            row(x, y, pw, rowH - 3, i == sel, labels[i], vals[i]);
+            y += rowH;
         }
-        text(P.font, "B  Resume       A  Select", W / 2, py + ph + 8, C_TEXT, true);
+        hints({{"A", "Select"}, {"B", "Resume"}}, x);
         drawToast();
         drawBanner();
         SDL_RenderPresent(P.ren);
@@ -3008,6 +3154,20 @@ static bool openFonts() {
     if (!P.font && sys) P.font = TTF_OpenFontRW(SDL_RWFromConstMem(f.address, f.size), 1, 30);
     if (!P.bigFont && sys && (P.bigFont = TTF_OpenFontRW(SDL_RWFromConstMem(f.address, f.size), 1, 42)))
         TTF_SetFontStyle(P.bigFont, TTF_STYLE_BOLD);
+    std::string head = SD("sdmc:/config/lumrift/fonts/Unbounded-Bold.ttf");
+    const bool unbounded = exists(head);
+    auto open = [&](const char* path, int size) {
+        if (exists(path)) return TTF_OpenFont(path, size);
+        return sys ? TTF_OpenFontRW(SDL_RWFromConstMem(f.address, f.size), 1, size) : nullptr;
+    };
+    P.ui = open(reg, 26);
+    P.small = open(reg, 20);
+    P.headFont = open(unbounded ? head.c_str() : bold, unbounded ? 27 : 34);  // it runs wide
+    P.headSmall = open(unbounded ? head.c_str() : bold, unbounded ? 20 : 26);
+    if (!P.ui) P.ui = P.font;
+    if (!P.small) P.small = P.font;
+    if (!P.headFont) P.headFont = P.bigFont;
+    if (!P.headSmall) P.headSmall = P.headFont;
     return P.font && P.bigFont;
 }
 
@@ -3566,6 +3726,10 @@ int main(int argc, char** argv) {
 
     if (P.audio) SDL_CloseAudioDevice(P.audio);
     if (P.tex) SDL_DestroyTexture(P.tex);
+    if (P.headSmall && P.headSmall != P.headFont) TTF_CloseFont(P.headSmall);
+    if (P.headFont && P.headFont != P.bigFont) TTF_CloseFont(P.headFont);
+    if (P.small && P.small != P.font) TTF_CloseFont(P.small);
+    if (P.ui && P.ui != P.font) TTF_CloseFont(P.ui);
     if (P.font) TTF_CloseFont(P.font);
     if (P.bigFont) TTF_CloseFont(P.bigFont);
     TTF_Quit();
