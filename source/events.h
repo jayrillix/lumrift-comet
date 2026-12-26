@@ -45,8 +45,8 @@ static std::vector<Bit> bits;
 static const Kind* showing = nullptr;
 static float level = 0;                          // fades in and out as an event begins and ends
 static float grown = 0;                          // how much snow has settled, 0 to 1
-static float drift[W / 8 + 2];                   // snow along the bottom, every 8 pixels
-static const int DRIFTS = W / 8 + 2;
+static float drift[1720 / 8 + 2];                 // snow along the bottom, every 8 pixels
+#define DRIFTS (W / 8 + 2)
 static Uint32 last = 0;                          // when the last frame was
 
 static float rnd() { return (float)rand() / (float)RAND_MAX; }

@@ -56,7 +56,11 @@
 #define COMET_VERSION "dev"
 #endif
 
-static const int W = 1280, H = 720;
+// What everything is laid out on: 1280x720, stretched to the screen. On a wider screen
+// it's wider too. When the screen is taller than it's wide (a phone held
+// upright) it's 720 wide and as tall as the screen: the game on top, the buttons underneath. See orient().
+static int W = 1280, H = 720;
+static bool upright() { return H > W; }
 static const char* DEFAULT_RETURN = "sdmc:/switch/lumrift/lumrift.nro";
 #ifdef COMET_PC
 #define ROOT SD("sdmc:/config/lumrift-comet")  // in Lumrift's folder on the PC
@@ -1715,24 +1719,44 @@ static void fill(int x, int y, int w, int h, SDL_Color c) {
     SDL_RenderFillRect(P.ren, &r);
 }
 
-// Where the game goes on the 1280x720 screen, for the chosen Size.
+// Call this before laying anything out: the screen may have been turned.
+static void orient() {
+#ifdef COMET_PC
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(P.win, &ww, &wh);
+    if (ww <= 0 || wh <= 0) return;
+    const bool up = wh > ww * 1.15f;
+    // a phone on its side is much wider than a television: use the room
+    const int w = up ? 720 : ww > wh * 1.85f ? std::min((int)(720.f * ww / wh + 0.5f), 1720) : 1280, h = up ? std::clamp((int)(720.f * wh / ww + 0.5f), 1120, 1680) : 720;
+    if (w == W && h == H) return;
+    W = w;
+    H = h;
+    SDL_RenderSetLogicalSize(P.ren, W, H);
+#endif
+}
+static int fitW(int w) { return upright() ? W : w; }                      // a menu's width: all of an upright screen
+static int rowTall(int h, int least = 64) { return upright() ? std::max(h, least) : h; }  // rows a thumb can hit
+namespace touch { static int room(); }  // how much of the bottom of the screen the buttons take
+
+// Where the game goes on the screen, for the chosen Size.
 static SDL_Rect gameRect(int fw, int fh) {
+    const int h = H - touch::room();
     int dw, dh;
     if (G.size == SIZE_STRETCH) {
         dw = W;
-        dh = H;
+        dh = h;
     } else {
-        dh = H;
-        dw = (int)(H * P.aspect + 0.5f);
+        dh = h;
+        dw = (int)(h * P.aspect + 0.5f);
         if (dw > W) { dw = W; dh = (int)(W / P.aspect + 0.5f); }
         if (G.size == SIZE_INTEGER && fh > 0) {  // whole multiples of the game's height: every pixel the same size
-            int k = std::max(1, H / fh);
+            int k = std::max(1, (upright() ? dh : h) / fh);
             dh = fh * k;
             dw = (int)(dh * P.aspect + 0.5f);
         }
     }
     (void)fw;
-    return SDL_Rect{(W - dw) / 2, (H - dh) / 2, dw, dh};
+    return SDL_Rect{(W - dw) / 2, (h - dh) / 2, dw, dh};
 }
 
 static void drawGame() {
@@ -1887,7 +1911,8 @@ static int midY(TTF_Font* f, int cy) {
 
 #include "events.h"  // the same snow and lights as lumrift.com, when there's an event
 
-static const int PAD = 28, TOP = 137, FOOT = 664;  // of a panel: its margin, where rows start, the middle of the hints
+static const int PAD = 28, TOP = 137;  // of a panel: its margin, and where rows start
+#define FOOT (H - 56)                 // the middle of the hints
 
 // The panel and its heading. w is its width; k slides it in (0 to 1).
 // Where the rows and hints are, for tapping them (touch.h).
@@ -1979,8 +2004,12 @@ static std::string gameTitle(std::string* tags = nullptr) {
 static void drawToast() {
     if (!P.toast[0] || SDL_GetTicks() > P.toastUntil) return;
     int w = textW(P.ui, P.toast) + 48;
-    card(W / 2 - w / 2, H - 92, w, 52, 10, C_CARD, C_ACCENT);
-    text(P.ui, P.toast, W / 2, midY(P.ui, H - 66), C_TEXT, true);
+    const int y = H - 92 - touch::room();
+    TTF_Font* f = P.ui;
+    if (w > W - 24) { f = P.small; w = std::min(W - 24, textW(f, P.toast) + 36); }
+    card(W / 2 - w / 2, y, w, 52, 10, C_CARD, C_ACCENT);
+    if (textW(f, P.toast) > w - 24) textClipped(f, P.toast, W / 2 - w / 2 + 14, midY(f, y + 26), w - 28, C_TEXT);
+    else text(f, P.toast, W / 2, midY(f, y + 26), C_TEXT, true);
 }
 
 // --- light guns: aiming ---------------------------------------------------------------------
@@ -2367,6 +2396,7 @@ static void hwPresentDirect() {
 enum MenuResult { MENU_RESUME, MENU_QUIT };
 
 static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
+    orient();
 #ifdef COMET_PC
     SDL_Delay(8);  // menus redraw at about the screen's pace instead of as fast as the PC can
 #endif
@@ -2403,10 +2433,13 @@ static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
 // Cheat list: A turns a code on or off, B goes back.
 static void cheatMenu() {
     int sel = 0, scroll = 0;
-    const int rows = 10, rowH = 50, pw = 760;
+    const int rows = 10;
+    int rowH = 50, pw = 760;
     while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
+        rowH = rowTall(50);
+        pw = fitW(760);
         int n = (int)CHEATS.size();
         if (down & HidNpadButton_B) break;
         if (n && (down & HidNpadButton_AnyUp)) sel = (sel + n - 1) % n;
@@ -2467,10 +2500,13 @@ static bool overlayWanted() {
 static void achievementsMenu() {
     std::vector<ra::Entry> list = ra::list();
     int sel = 0, scroll = 0;
-    const int rows = 7, rowH = 72, pw = 760;
+    const int rows = 7;
+    int rowH = 72, pw = 760;
     while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
+        rowH = rowTall(72);
+        pw = fitW(760);
         int n = (int)list.size();
         if (down & (HidNpadButton_B | HidNpadButton_A)) break;
         if (n && (down & HidNpadButton_AnyUp)) sel = (sel + n - 1) % n;
@@ -2563,7 +2599,7 @@ static void captureButton(int r, const std::string& name) {
                 return;
             }
         drawGame();
-        panel(760, "Press a button", "for " + name);
+        panel(fitW(760), "Press a button", "for " + name);
         int left = (int)((until - SDL_GetTicks()) / 1000 + 1);
         text(P.headFont, std::to_string(std::clamp(left, 1, 5)), PAD + 6, TOP + 20, C_ACCENT);
         text(P.ui, "Wait to keep it as it was.", PAD + 6, TOP + 76, C_DIM);
@@ -2590,7 +2626,7 @@ static void playerOrderMenu() {
             names = pcPadNames();
         }
         drawGame();
-        const int pw = 760;
+        const int pw = fitW(760);
         panel(pw, "Player order", "Player " + std::to_string(next + 1) + ": press the bottom button (Xbox A) on its controller");
         for (int i = 0; i < 4; i++)
             row(0, TOP + i * 56, pw, 52, i == next, "Player " + std::to_string(i + 1),
@@ -2674,18 +2710,18 @@ static void phoneMenu(bool pics = false) {
         readButtons(&down);
         if (down & (HidNpadButton_B | HidNpadButton_A)) break;
         drawGame();
-        const int pw = 820, x = PAD + 6;
+        const int pw = fitW(820), x = PAD + 6;
         panel(pw, pics ? "Picture saved" : "Phone as a controller", "");
         auto line = [&](TTF_Font* f, int y, const std::string& t, SDL_Color c, int w) { textClipped(f, t, x, midY(f, y), w, c); };
         if (!ok) {
             line(P.ui, TOP + 30, err, C_DIM, pw - x * 2);
         } else {
-            const int cell = std::max(4, 340 / std::max(1, qr.size + 8)), qs = (qr.size + 8) * cell, qx = pw - qs - PAD, qy = TOP + 6;
+            const int cell = std::max(4, 340 / std::max(1, qr.size + 8)), qs = (qr.size + 8) * cell, qx = upright() ? (pw - qs) / 2 : pw - qs - PAD, qy = upright() ? TOP + 330 : TOP + 6;
             roundFill(qx, qy, qs, qs, 12, {255, 255, 255, 255});
             for (int y = 0; y < qr.size; y++)
                 for (int c = 0; c < qr.size; c++)
                     if (qr.at(c, y)) fill(qx + (c + 4) * cell, qy + (y + 4) * cell, cell, cell, {0, 0, 0, 255});
-            const int tw = pw - qs - PAD * 2 - 30, n = phonepad::phones();
+            const int tw = upright() ? pw - x * 2 : pw - qs - PAD * 2 - 30, n = phonepad::phones();
             line(P.ui, TOP + 30, "1. Phone on the same Wi-Fi", C_TEXT, tw);
             line(P.ui, TOP + 78, "2. Scan the code", C_TEXT, tw);
             line(P.ui, TOP + 126, pics ? "3. Tap and hold to save it" : "3. Turn it sideways to play", C_TEXT, tw);
@@ -2708,11 +2744,14 @@ static void phoneMenu(bool pics = false) {
 static void controlsMenu() {
     enum { C_SWAP, C_SCOPE, C_PLAYERS, C_PHONE, C_RESET, C_FIRST };
     int sel = 0, scroll = 0;
-    const int rows = 10, rowH = 50, pw = 760;
+    const int rows = 10;
+    int rowH = 50, pw = 760;
     bool dirty = false;
     while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
+        rowH = rowTall(50);
+        pw = fitW(760);
         int n = C_FIRST + 16;
         if (down & HidNpadButton_B) break;
         if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
@@ -2841,7 +2880,7 @@ static bool timeMachineMenu() {
         const int px = 0, pw = W, py = 80;
         panel(W, "Time machine", G.timeMachine ? "A save point every 10 minutes you play" : "Off for this game");
         if (!n) {
-            text(P.ui, G.timeMachine ? "Nothing here yet. The first save point comes after 10 minutes." : "Turn it on to keep a save point every 10 minutes you play.",
+            text(upright() ? P.small : P.ui, G.timeMachine ? "Nothing here yet. The first save point comes after 10 minutes." : "Turn it on to keep a save point every 10 minutes you play.",
                  W / 2, py + 240, C_DIM, true);
         } else {
             SDL_Rect clip{px, py + 90, pw, 340};
@@ -2911,7 +2950,7 @@ static bool reportMenu() {
             break;
         }
         drawGame();
-        const int pw = 760;
+        const int pw = fitW(760);
         panel(pw, "Report a problem", "What's wrong with this game?");
         for (int i = 0; i < n; i++) row(0, TOP + i * rowH, pw, rowH - 4, i == sel, KINDS[i][1]);
         text(P.small, "Sends the game's name, your choice and Comet's log.", PAD + 6, TOP + n * rowH + 24, C_DIM);
@@ -2929,11 +2968,12 @@ static void settingsMenu() {
     std::vector<int> items;
     for (int i = 0; i < S_COUNT; i++)
         if (!(i == S_FAST3D && !(HW.on && HW.directOk)) && !(i >= S_TOUCH && i <= S_TFADE && !touch::possible()) && !(i == S_GUN && !GUN.device)) items.push_back(i);
-    const int n = (int)items.size(), pw = 560, rowH = 52;
+    const int n = (int)items.size();
     int sel = 0;
     while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
+        const int pw = fitW(560), rowH = rowTall(52, H >= 1360 ? 64 : 56);
         ra::idle();
         if (down & HidNpadButton_B) break;
         if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
@@ -2964,7 +3004,7 @@ static void settingsMenu() {
             saveGameSettings();
         }
         drawGame();
-        if (items[sel] >= S_TOUCH && items[sel] <= S_TFADE) touch::draw(true);  // see the change as it's made
+        if (items[sel] >= S_TOUCH && items[sel] <= S_TFADE && !upright()) touch::draw(true);  // see the change as it's made
         panel(pw, "Settings", "Kept for this game");
         const char* help = "";
         for (int r = 0; r < n; r++) {
@@ -2995,6 +3035,7 @@ static void settingsMenu() {
             if (!*c) break;
         }
         text(P.small, line, PAD + 6, y, C_DIM);
+        if (items[sel] >= S_TOUCH && items[sel] <= S_TFADE && upright()) touch::draw(true);
         hints({{"A", "Change"}, {"B", "Back"}});
         drawToast();
         SDL_RenderPresent(P.ren);
@@ -3071,7 +3112,7 @@ static MenuResult pauseMenu() {
         }
 
         drawGame();
-        const int pw = 560, rowH = 43;
+        const int pw = fitW(560), rowH = rowTall(43, 72);
         const float t = std::min(1.f, (SDL_GetTicks() - opened) / 140.f), k = 1 - (1 - t) * (1 - t);
         const int x = (int)(-pw * (1 - k));
         std::string tags, title = gameTitle(&tags), core = P.sys.library_name ? P.sys.library_name : COMET_CORE;
@@ -3117,9 +3158,19 @@ static void errorScreen(const std::string& msg) {
         if (down & (HidNpadButton_A | HidNpadButton_B | HidNpadButton_Plus)) break;
         SDL_SetRenderDrawColor(P.ren, 23, 12, 41, 255);
         SDL_RenderClear(P.ren);
-        text(P.bigFont, "Lumrift Comet couldn't start this game", W / 2, 260, {255, 255, 255, 255}, true);
-        text(P.font, msg, W / 2, 330, {200, 205, 230, 255}, true);
-        text(P.font, "Press A to go back", W / 2, 420, C_ACCENT, true);
+        const char* head = "Lumrift Comet couldn't start this game";
+        text(textW(P.bigFont, head) > W - 40 ? P.font : P.bigFont, head, W / 2, 260, {255, 255, 255, 255}, true);
+        int y = 330;
+        std::string line, word;
+        for (const char* c = msg.c_str();; c++) {  // over as many lines as it needs
+            if (*c && *c != ' ') { word += *c; continue; }
+            if (!line.empty() && textW(P.font, line + " " + word) > W - 60) { text(P.font, line, W / 2, y, {200, 205, 230, 255}, true); y += 36; line.clear(); }
+            line += (line.empty() ? "" : " ") + word;
+            word.clear();
+            if (!*c) break;
+        }
+        text(P.font, line, W / 2, y, {200, 205, 230, 255}, true);
+        text(P.font, upright() ? "Tap to go back" : "Press A to go back", W / 2, y + 90, C_ACCENT, true);
         SDL_RenderPresent(P.ren);
     }
 }
@@ -3377,7 +3428,9 @@ int main(int argc, char** argv) {
     // draws it, so GPU cores can render into the same window.
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengl");
-    P.win = SDL_CreateWindow("Lumrift Comet", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, W, H,
+    int testW = W, testH = H;  // testing: COMET_WINDOWED=720x1440 is a phone held upright
+    if (const char* z = getenv("COMET_WINDOWED")) if (sscanf(z, "%dx%d", &testW, &testH) != 2) testW = W, testH = H;
+    P.win = SDL_CreateWindow("Lumrift Comet", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, testW, testH,
                              getenv("COMET_WINDOWED") ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
     P.ren = SDL_CreateRenderer(P.win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!P.ren) P.ren = SDL_CreateRenderer(P.win, -1, 0);
@@ -3388,6 +3441,7 @@ int main(int argc, char** argv) {
     P.ren = SDL_CreateRenderer(P.win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
 #endif
     openFonts();
+    orient();
     touch::init();
 
     {
@@ -3570,6 +3624,7 @@ int main(int argc, char** argv) {
             }
             if (phonepad::running())
                 for (int i = 1; i < 4; i++) P.held[i] |= phonepad::held(i);  // phones are players 2-4
+            orient();
             const bool touchMenu = touch::play(P.held[0], P.sticks[0]);
             if (TV.on && !tvInput()) break;
             aimUpdate();

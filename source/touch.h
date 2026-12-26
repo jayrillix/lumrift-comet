@@ -8,7 +8,7 @@
 
 namespace touch {
 
-struct Finger { long long id; float x, y; };  // in Comet's 1280x720 layout
+struct Finger { long long id; float x, y; };  // in Comet's own layout (W by H)
 
 static std::vector<Finger> read() {
     std::vector<Finger> out;
@@ -57,7 +57,7 @@ static const uint64_t MENU = 1ull << 62;  // not a button of any controller: ope
 static std::vector<Button> g_buttons;
 static Round g_pad, g_stick, g_stick2;
 static std::map<long long, Zone> g_zone;  // what each finger went down on: a thumb may slide off the D-pad and still steer
-static bool g_on = false, g_wait = false;  // showing; waiting for every finger to lift
+static bool g_on = false, g_wait = false, g_was = false;  // showing; waiting for every finger to lift
 static uint64_t g_pressed = 0;
 static float g_sx[2] = {}, g_sy[2] = {};
 
@@ -85,6 +85,8 @@ static void load() {
 }
 
 static bool shown() { return g_on && SET.on; }
+// Upright, the buttons have the bottom of the screen to themselves and are there from the start.
+static int room() { return upright() && shown() ? (analogCore() ? 720 : 650) : 0; }
 static void lift() { g_wait = true; g_zone.clear(); g_pressed = 0; }  // whatever is touching now doesn't count
 
 static bool used(uint64_t nx) {
@@ -100,10 +102,13 @@ static void layout() {
     const bool sticks = analogCore(), hot = G.hotkeys && !gunOn();
     // Everything grows or shrinks around the middle of the D-pad and of A and B, so thumbs stay where they were.
     const float k = std::min(SET.size == 0 ? 0.84f : SET.size == 2 ? 1.16f : 1.f, sticks ? 1.f : 2.f);
-    const float lx = 150, rx = W - 150.f, low = 492, up = low - 118 * k - 17 - 31 * k, down = std::min(low + 118 * k + 34 + 26 * k, H - 6 - 26 * k);
-    g_pad = {true, lx, sticks ? 196.f : low, (sticks ? 80.f : 118.f) * k};
+    // Upright: the same arrangement, moved to the bottom of the screen, with Select and Start in the middle.
+    const bool tall = upright();
+    const float top = tall ? H - (sticks ? 720.f : 650.f) - 12 : 0, mid = 196 + (tall ? top : 0);
+    const float lx = 150, rx = W - 150.f, low = tall ? (sticks ? top + 492 : H - 340.f) : 492, up = low - 118 * k - 17 - 31 * k, down = std::min(low + 118 * k + 34 + 26 * k, H - 6 - 26 * k);
+    g_pad = {true, lx, sticks ? mid : low, (sticks ? 80.f : 118.f) * k};
     g_stick = {sticks, lx, low, 112 * k};
-    g_stick2 = {!strcmp(COMET_CORE, "mupen64plus_next") || !strcmp(COMET_CORE, "pcsx_rearmed"), rx, 196, 80 * k};
+    g_stick2 = {!strcmp(COMET_CORE, "mupen64plus_next") || !strcmp(COMET_CORE, "pcsx_rearmed"), rx, mid, 80 * k};
     auto add = [&](uint64_t nx, const char* label, float x, float y, float w, float h) { if (used(nx)) g_buttons.push_back({nx, label, x, y, w * k, h * k}); };
     if (used(HidNpadButton_X) || used(HidNpadButton_Y)) {
         add(HidNpadButton_A, "A", rx + 80 * k, low, 92, 92);
@@ -119,12 +124,12 @@ static void layout() {
     add(HidNpadButton_R, "R", zr ? rx + 62 * k : rx, up, zr ? 110 : 170, 62);
     if (zl) add(HidNpadButton_ZL, "ZL", lx + 62 * k, up, 110, 62);
     if (zr) add(HidNpadButton_ZR, "ZR", rx - 62 * k, up, 110, 62);
-    add(HidNpadButton_Minus, "Select", lx, down, 130, 52);
-    add(HidNpadButton_Plus, "Start", rx, down, 130, 52);
-    g_buttons.push_back({MENU, "Menu", 78, 52, 116, 56});
+    add(HidNpadButton_Minus, "Select", tall ? W / 2 - 78.f : lx, down, 130, 52);
+    add(HidNpadButton_Plus, "Start", tall ? W / 2 + 78.f : rx, down, 130, 52);
+    g_buttons.push_back({MENU, "Menu", 78, top + 52, 116, 56});
     if (hot) {
-        g_buttons.push_back({HidNpadButton_ZL, "\xc2\xab", W - 190.f, 52, 84, 56});  // rewind
-        g_buttons.push_back({HidNpadButton_ZR, "\xc2\xbb", W - 82.f, 52, 84, 56});   // fast-forward
+        g_buttons.push_back({HidNpadButton_ZL, "\xc2\xab", W - 190.f, top + 52, 84, 56});  // rewind
+        g_buttons.push_back({HidNpadButton_ZR, "\xc2\xbb", W - 82.f, top + 52, 84, 56});   // fast-forward
     }
 }
 
@@ -141,6 +146,9 @@ static uint64_t keysAt(const Finger& f) {  // a thumb between two buttons presse
 // Once a frame, with the real controller's buttons. Adds what's touched to player 1's; true: open the menu.
 static bool play(uint64_t& held, HidAnalogStickState sticks[2]) {
     const std::vector<Finger> now = read();
+    static bool first = true;
+    if (first || (upright() && !g_was)) { if (upright()) g_on = true; first = false; }
+    g_was = upright();
     if (held) { if (g_on) lift(); g_on = false; }
     if (!SET.on || gunOn()) { g_on = false; return false; }
     if (now.empty()) { g_wait = false; g_zone.clear(); g_pressed = 0; g_sx[0] = g_sx[1] = g_sy[0] = g_sy[1] = 0; return false; }
@@ -207,6 +215,17 @@ static void plate(float x, float y, float w, float h, float r, bool on) {
 static void draw(bool preview = false) {
     if (!shown() && !preview) return;
     layout();
+    if (!preview && room()) {  // the night sky the menus have, under the game
+        const int y0 = H - room();
+        fill(0, y0, W, room(), {13, 9, 24, 255});
+        fill(0, y0, W, 1, {42, 37, 64, 255});
+        uint32_t s = 11;
+        for (int i = 0; i < 46; i++) {
+            s = s * 1103515245u + 12345u;
+            const int d = i % 6 ? 1 : 2;
+            fill((int)((s >> 16) % (unsigned)W), y0 + 2 + (int)((s >> 5) % (unsigned)(room() - 4)), d, d, {244, 238, 255, (Uint8)(30 + (s >> 24) % 80)});
+        }
+    }
     const SDL_Color quiet{244, 238, 255, (Uint8)(SET.look == 0 ? 120 : SET.look == 2 ? 240 : 190)}, lit{24, 12, 40, 255};
     if (g_pad.on) {
         const float x = g_pad.x, y = g_pad.y, r = g_pad.r, a = r * 0.64f, m = r * 0.66f;
