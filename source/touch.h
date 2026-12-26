@@ -31,7 +31,9 @@ static std::vector<Finger> read() {
     return out;
 }
 
+static void load();
 static void init() {
+    load();
 #ifndef COMET_PC
     hidInitializeTouchScreen();
 #endif
@@ -59,7 +61,30 @@ static bool g_on = false, g_wait = false;  // showing; waiting for every finger 
 static uint64_t g_pressed = 0;
 static float g_sx[2] = {}, g_sy[2] = {};
 
-static bool shown() { return g_on && G.touch; }
+// The same for every game: sdmc:/config/lumrift-comet/touch.ini
+static struct { bool on = true; int size = 1, look = 1; } SET;
+static const char* const SIZES[3] = {"Small", "Normal", "Large"};
+static const char* const LOOKS[3] = {"Faint", "Normal", "Solid"};
+static std::string path() { return std::string(ROOT) + "/touch.ini"; }
+static void save() {
+    char b[64];
+    int n = snprintf(b, sizeof b, "on = %d\nsize = %d\nlook = %d\n", SET.on ? 1 : 0, SET.size, SET.look);
+    writeFile(path(), b, n);
+}
+static void load() {
+    FILE* f = fopen(path().c_str(), "r");
+    if (!f) return;
+    char k[32];
+    int v;
+    while (fscanf(f, " %31[^= ] = %d", k, &v) == 2) {
+        if (!strcmp(k, "on")) SET.on = v != 0;
+        else if (!strcmp(k, "size")) SET.size = std::clamp(v, 0, 2);
+        else if (!strcmp(k, "look")) SET.look = std::clamp(v, 0, 2);
+    }
+    fclose(f);
+}
+
+static bool shown() { return g_on && SET.on; }
 static void lift() { g_wait = true; g_zone.clear(); g_pressed = 0; }  // whatever is touching now doesn't count
 
 static bool used(uint64_t nx) {
@@ -73,27 +98,29 @@ static bool used(uint64_t nx) {
 static void layout() {
     g_buttons.clear();
     const bool sticks = analogCore(), hot = G.hotkeys && !gunOn();
-    const float lx = 150, rx = W - 150.f, low = 492;
-    g_pad = {true, lx, sticks ? 196.f : low, sticks ? 80.f : 118.f};
-    g_stick = {sticks, lx, low, 112};
-    g_stick2 = {!strcmp(COMET_CORE, "mupen64plus_next") || !strcmp(COMET_CORE, "pcsx_rearmed"), rx, 196, 80};
-    auto add = [](uint64_t nx, const char* label, float x, float y, float w, float h) { if (used(nx)) g_buttons.push_back({nx, label, x, y, w, h}); };
+    // Everything grows or shrinks around the middle of the D-pad and of A and B, so thumbs stay where they were.
+    const float k = std::min(SET.size == 0 ? 0.84f : SET.size == 2 ? 1.16f : 1.f, sticks ? 1.f : 2.f);
+    const float lx = 150, rx = W - 150.f, low = 492, up = low - 118 * k - 17 - 31 * k, down = std::min(low + 118 * k + 34 + 26 * k, H - 6 - 26 * k);
+    g_pad = {true, lx, sticks ? 196.f : low, (sticks ? 80.f : 118.f) * k};
+    g_stick = {sticks, lx, low, 112 * k};
+    g_stick2 = {!strcmp(COMET_CORE, "mupen64plus_next") || !strcmp(COMET_CORE, "pcsx_rearmed"), rx, 196, 80 * k};
+    auto add = [&](uint64_t nx, const char* label, float x, float y, float w, float h) { if (used(nx)) g_buttons.push_back({nx, label, x, y, w * k, h * k}); };
     if (used(HidNpadButton_X) || used(HidNpadButton_Y)) {
-        add(HidNpadButton_A, "A", rx + 80, low, 92, 92);
-        add(HidNpadButton_B, "B", rx, low + 80, 92, 92);
-        add(HidNpadButton_X, "X", rx, low - 80, 92, 92);
-        add(HidNpadButton_Y, "Y", rx - 80, low, 92, 92);
+        add(HidNpadButton_A, "A", rx + 80 * k, low, 92, 92);
+        add(HidNpadButton_B, "B", rx, low + 80 * k, 92, 92);
+        add(HidNpadButton_X, "X", rx, low - 80 * k, 92, 92);
+        add(HidNpadButton_Y, "Y", rx - 80 * k, low, 92, 92);
     } else {
-        add(HidNpadButton_A, "A", rx + 66, low - 26, 116, 116);
-        add(HidNpadButton_B, "B", rx - 66, low + 26, 116, 116);
+        add(HidNpadButton_A, "A", rx + 66 * k, low - 26 * k, 116, 116);
+        add(HidNpadButton_B, "B", rx - 66 * k, low + 26 * k, 116, 116);
     }
     const bool zl = !hot && used(HidNpadButton_ZL), zr = !hot && used(HidNpadButton_ZR);
-    add(HidNpadButton_L, "L", zl ? lx - 62 : lx, 330, zl ? 110 : 170, 62);
-    add(HidNpadButton_R, "R", zr ? rx + 62 : rx, 330, zr ? 110 : 170, 62);
-    if (zl) add(HidNpadButton_ZL, "ZL", lx + 62, 330, 110, 62);
-    if (zr) add(HidNpadButton_ZR, "ZR", rx - 62, 330, 110, 62);
-    add(HidNpadButton_Minus, "Select", lx, 670, 130, 52);
-    add(HidNpadButton_Plus, "Start", rx, 670, 130, 52);
+    add(HidNpadButton_L, "L", zl ? lx - 62 * k : lx, up, zl ? 110 : 170, 62);
+    add(HidNpadButton_R, "R", zr ? rx + 62 * k : rx, up, zr ? 110 : 170, 62);
+    if (zl) add(HidNpadButton_ZL, "ZL", lx + 62 * k, up, 110, 62);
+    if (zr) add(HidNpadButton_ZR, "ZR", rx - 62 * k, up, 110, 62);
+    add(HidNpadButton_Minus, "Select", lx, down, 130, 52);
+    add(HidNpadButton_Plus, "Start", rx, down, 130, 52);
     g_buttons.push_back({MENU, "Menu", 78, 52, 116, 56});
     if (hot) {
         g_buttons.push_back({HidNpadButton_ZL, "\xc2\xab", W - 190.f, 52, 84, 56});  // rewind
@@ -115,7 +142,7 @@ static uint64_t keysAt(const Finger& f) {  // a thumb between two buttons presse
 static bool play(uint64_t& held, HidAnalogStickState sticks[2]) {
     const std::vector<Finger> now = read();
     if (held) { if (g_on) lift(); g_on = false; }
-    if (!G.touch || gunOn()) { g_on = false; return false; }
+    if (!SET.on || gunOn()) { g_on = false; return false; }
     if (now.empty()) { g_wait = false; g_zone.clear(); g_pressed = 0; g_sx[0] = g_sx[1] = g_sy[0] = g_sy[1] = 0; return false; }
     if (!g_on && !g_wait && !held) { g_on = true; lift(); }
     if (!g_on || g_wait) return false;
@@ -172,15 +199,15 @@ static void label(const char* s, float x, float y, SDL_Color c) {  // kept, so n
 }
 
 static void plate(float x, float y, float w, float h, float r, bool on) {
-    if (on) { roundFill((int)(x - w / 2), (int)(y - h / 2), (int)w, (int)h, (int)r, {204, 119, 255, 170}); return; }
-    roundFill((int)(x - w / 2), (int)(y - h / 2), (int)w, (int)h, (int)r, {233, 210, 255, 46});
-    roundFill((int)(x - w / 2) + 2, (int)(y - h / 2) + 2, (int)w - 4, (int)h - 4, (int)r - 2, {24, 16, 44, 120});
+    if (on) { roundFill((int)(x - w / 2), (int)(y - h / 2), (int)w, (int)h, (int)r, {204, 119, 255, 190}); return; }
+    roundFill((int)(x - w / 2), (int)(y - h / 2), (int)w, (int)h, (int)r, {233, 210, 255, (Uint8)(SET.look == 0 ? 30 : SET.look == 2 ? 90 : 46)});
+    roundFill((int)(x - w / 2) + 2, (int)(y - h / 2) + 2, (int)w - 4, (int)h - 4, (int)r - 2, {24, 16, 44, (Uint8)(SET.look == 0 ? 50 : SET.look == 2 ? 225 : 120)});
 }
 
-static void draw() {
-    if (!shown()) return;
+static void draw(bool preview = false) {
+    if (!shown() && !preview) return;
     layout();
-    const SDL_Color quiet{244, 238, 255, 190}, lit{24, 12, 40, 255};
+    const SDL_Color quiet{244, 238, 255, (Uint8)(SET.look == 0 ? 120 : SET.look == 2 ? 240 : 190)}, lit{24, 12, 40, 255};
     if (g_pad.on) {
         const float x = g_pad.x, y = g_pad.y, r = g_pad.r, a = r * 0.64f, m = r * 0.66f;
         plate(x, y, r * 2 + 14, r * 2 + 14, r + 7, false);

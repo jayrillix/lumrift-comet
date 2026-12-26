@@ -278,7 +278,6 @@ static struct {
     bool fps = false;     // frame rate in the corner
     bool gun = false;     // light gun (when the core has one)
     bool timeMachine = true;  // a save point every ten minutes
-    bool touch = true;    // buttons on the screen once it's touched
 } G;
 
 static std::string gameIniPath();
@@ -296,7 +295,6 @@ static void loadGameSettings() {
         else if (!strcmp(k, "fast3d")) G.fast3d = atoi(v) != 0;
         else if (!strcmp(k, "fps")) G.fps = atoi(v) != 0;
         else if (!strcmp(k, "light_gun")) G.gun = atoi(v) != 0;
-        else if (!strcmp(k, "touch")) G.touch = atoi(v) != 0;
         else if (!strcmp(k, "timemachine")) G.timeMachine = atoi(v) != 0;
     }
     fclose(f);
@@ -1314,8 +1312,8 @@ static std::string remapGamePath() { return std::string(ROOT) + "/games/" + COME
 static void saveGameSettings() {
     mkdirs(std::string(ROOT) + "/games/" + COMET_CORE);
     char buf[200];
-    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\nfast3d = %d\nfps = %d\ntimemachine = %d\nlight_gun = %d\ntouch = %d\n", G.screen,
-                     G.size, G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0, G.fast3d ? 1 : 0, G.fps ? 1 : 0, G.timeMachine ? 1 : 0, G.gun ? 1 : 0, G.touch ? 1 : 0);
+    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\nfast3d = %d\nfps = %d\ntimemachine = %d\nlight_gun = %d\n", G.screen,
+                     G.size, G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0, G.fast3d ? 1 : 0, G.fps ? 1 : 0, G.timeMachine ? 1 : 0, G.gun ? 1 : 0);
     writeFile(gameIniPath(), buf, n);
 }
 
@@ -2927,10 +2925,10 @@ static bool reportMenu() {
 
 // How this game looks and plays. The panel leaves the game in view, so a change shows right away.
 static void settingsMenu() {
-    enum { S_SCREEN, S_SIZE, S_FAST3D, S_FPS, S_HOTKEYS, S_TOUCH, S_GUN, S_COUNT };
+    enum { S_SCREEN, S_SIZE, S_FAST3D, S_FPS, S_HOTKEYS, S_TOUCH, S_TSIZE, S_TFADE, S_GUN, S_COUNT };
     std::vector<int> items;
     for (int i = 0; i < S_COUNT; i++)
-        if (!(i == S_FAST3D && !(HW.on && HW.directOk)) && !(i == S_TOUCH && !touch::possible()) && !(i == S_GUN && !GUN.device)) items.push_back(i);
+        if (!(i == S_FAST3D && !(HW.on && HW.directOk)) && !(i >= S_TOUCH && i <= S_TFADE && !touch::possible()) && !(i == S_GUN && !GUN.device)) items.push_back(i);
     const int n = (int)items.size(), pw = 560, rowH = 52;
     int sel = 0;
     while (appletMainLoop()) {
@@ -2948,7 +2946,9 @@ static void settingsMenu() {
                 case S_FAST3D: G.fast3d = !G.fast3d; break;
                 case S_FPS: G.fps = !G.fps; break;
                 case S_HOTKEYS: G.hotkeys = !G.hotkeys; break;
-                case S_TOUCH: G.touch = !G.touch; break;
+                case S_TOUCH: touch::SET.on = !touch::SET.on; touch::save(); break;
+                case S_TSIZE: touch::SET.size = (touch::SET.size + 3 + dir) % 3; touch::save(); break;
+                case S_TFADE: touch::SET.look = (touch::SET.look + 3 + dir) % 3; touch::save(); break;
                 case S_GUN:
                     G.gun = !G.gun;
                     retro_set_controller_port_device(GUN.port, G.gun ? GUN.device : P.padDevice[GUN.port]);
@@ -2964,6 +2964,7 @@ static void settingsMenu() {
             saveGameSettings();
         }
         drawGame();
+        if (items[sel] >= S_TOUCH && items[sel] <= S_TFADE) touch::draw(true);  // see the change as it's made
         panel(pw, "Settings", "Kept for this game");
         const char* help = "";
         for (int r = 0; r < n; r++) {
@@ -2975,7 +2976,9 @@ static void settingsMenu() {
                 case S_FAST3D: label = "3D output"; val = G.fast3d ? "Fast" : "Compatible"; about = "Try Compatible if the picture is wrong or missing."; break;
                 case S_FPS: label = "Frame rate"; val = G.fps ? "Shown" : "Hidden"; about = "Shows how fast the game is running, in the corner."; break;
                 case S_HOTKEYS: label = "Rewind and fast-forward"; val = G.hotkeys ? "On" : "Off"; about = TXT_REWIND; break;
-                case S_TOUCH: label = "Touch controls"; val = G.touch ? "On" : "Off"; about = "Touch the screen for buttons. Pressing a real one hides them."; break;
+                case S_TOUCH: label = "Touch controls"; val = touch::SET.on ? "On" : "Off"; about = "Touch the screen for buttons. Pressing a real one hides them. For every game."; break;
+                case S_TSIZE: label = "Touch button size"; val = touch::SIZES[touch::SET.size]; about = "How big the buttons on the screen are. For every game."; break;
+                case S_TFADE: label = "Touch button look"; val = touch::LOOKS[touch::SET.look]; about = "How much of the game shows through the buttons. For every game."; break;
                 case S_GUN: label = "Light gun"; val = G.gun ? "On" : "Off"; about = "For games made for a light gun."; break;
             }
             if (r == sel) { val = "\xe2\x80\xb9  " + val + "  \xe2\x80\xba"; help = about; }
