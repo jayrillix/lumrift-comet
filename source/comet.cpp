@@ -278,6 +278,7 @@ static struct {
     bool fps = false;     // frame rate in the corner
     bool gun = false;     // light gun (when the core has one)
     bool timeMachine = true;  // a save point every ten minutes
+    bool touch = true;    // buttons on the screen once it's touched
 } G;
 
 static std::string gameIniPath();
@@ -295,6 +296,7 @@ static void loadGameSettings() {
         else if (!strcmp(k, "fast3d")) G.fast3d = atoi(v) != 0;
         else if (!strcmp(k, "fps")) G.fps = atoi(v) != 0;
         else if (!strcmp(k, "light_gun")) G.gun = atoi(v) != 0;
+        else if (!strcmp(k, "touch")) G.touch = atoi(v) != 0;
         else if (!strcmp(k, "timemachine")) G.timeMachine = atoi(v) != 0;
     }
     fclose(f);
@@ -1312,8 +1314,8 @@ static std::string remapGamePath() { return std::string(ROOT) + "/games/" + COME
 static void saveGameSettings() {
     mkdirs(std::string(ROOT) + "/games/" + COMET_CORE);
     char buf[200];
-    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\nfast3d = %d\nfps = %d\ntimemachine = %d\nlight_gun = %d\n", G.screen,
-                     G.size, G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0, G.fast3d ? 1 : 0, G.fps ? 1 : 0, G.timeMachine ? 1 : 0, G.gun ? 1 : 0);
+    int n = snprintf(buf, sizeof buf, "screen = %d\nsize = %d\nhotkeys = %d\nswap_ab = %d\nfast3d = %d\nfps = %d\ntimemachine = %d\nlight_gun = %d\ntouch = %d\n", G.screen,
+                     G.size, G.hotkeys ? 1 : 0, G.swapAB ? 1 : 0, G.fast3d ? 1 : 0, G.fps ? 1 : 0, G.timeMachine ? 1 : 0, G.gun ? 1 : 0, G.touch ? 1 : 0);
     writeFile(gameIniPath(), buf, n);
 }
 
@@ -1890,7 +1892,11 @@ static int midY(TTF_Font* f, int cy) {
 static const int PAD = 28, TOP = 137, FOOT = 664;  // of a panel: its margin, where rows start, the middle of the hints
 
 // The panel and its heading. w is its width; k slides it in (0 to 1).
+// Where the rows and hints are, for tapping them (touch.h).
+namespace touch { static void page(int w); static void rowAt(int x, int y, int w, int h, bool on); static void hintAt(int x, int y, int w, int h, const char* key); }
+
 static void panel(int w, std::string title, const std::string& sub, float k = 1) {
+    touch::page(w);
     fill(0, 0, W, H, {7, 6, 13, (Uint8)(90 * k)});
     const int x = (int)(-w * (1 - k));
     fill(x, 0, w, H, C_BG);
@@ -1919,6 +1925,7 @@ static void panel(int w, std::string title, const std::string& sub, float k = 1)
 
 // One row: a purple button when it's the chosen one. y is its top. Returns the colour its text should be.
 static SDL_Color rowBack(int x, int y, int w, int h, bool on) {
+    touch::rowAt(x, y, w, h, on);
     if (on) {
         roundFill(x + PAD - 12, y, w - PAD * 2 + 24, h, 9, C_ACCENT);
         events::onRow(P.ren, (float)(x + PAD - 12), (float)y, (float)(w - PAD * 2 + 24));
@@ -1940,7 +1947,9 @@ static void hints(std::initializer_list<std::pair<const char*, const char*>> lis
         card(x, FOOT - 15, bw, 30, 15, C_CARD, C_LINE);
         text(P.small, h.first, x + bw / 2, midY(P.small, FOOT), C_TEXT, true);
         text(P.small, h.second, x + bw + 9, midY(P.small, FOOT), C_DIM);
-        x += bw + 9 + textW(P.small, h.second) + 24;
+        const int tw = bw + 9 + textW(P.small, h.second);
+        touch::hintAt(x - 10, FOOT - 30, tw + 20, 60, h.first);
+        x += tw + 24;
     }
 }
 
@@ -2354,6 +2363,8 @@ static void hwPresentDirect() {
     SDL_GL_SwapWindow(P.win);
 }
 
+#include "touch.h"  // buttons on the screen, and tapping in the menus
+
 // --- pause menu ------------------------------------------------------------------------------
 enum MenuResult { MENU_RESUME, MENU_QUIT };
 
@@ -2384,6 +2395,9 @@ static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
     enterWas = enter;
     backWas = back;
 #endif
+    const uint64_t tapped = touch::menu();
+    held |= tapped;
+    down |= tapped;
     if (downOut) *downOut = down;
     return held;
 }
@@ -2449,7 +2463,7 @@ static void drawBanner() {
 // only SDL gives (scanlines): that frame goes the old way.
 static bool overlayWanted() {
     Uint32 now = SDL_GetTicks();
-    return (P.toast[0] && now <= P.toastUntil) || now <= BANNER.until || ra::hasMessage() || G.screen == SCREEN_SCANLINES;
+    return (P.toast[0] && now <= P.toastUntil) || now <= BANNER.until || ra::hasMessage() || touch::shown() || G.screen == SCREEN_SCANLINES;
 }
 
 static void achievementsMenu() {
@@ -2913,10 +2927,10 @@ static bool reportMenu() {
 
 // How this game looks and plays. The panel leaves the game in view, so a change shows right away.
 static void settingsMenu() {
-    enum { S_SCREEN, S_SIZE, S_FAST3D, S_FPS, S_HOTKEYS, S_GUN, S_COUNT };
+    enum { S_SCREEN, S_SIZE, S_FAST3D, S_FPS, S_HOTKEYS, S_TOUCH, S_GUN, S_COUNT };
     std::vector<int> items;
     for (int i = 0; i < S_COUNT; i++)
-        if (!(i == S_FAST3D && !(HW.on && HW.directOk)) && !(i == S_GUN && !GUN.device)) items.push_back(i);
+        if (!(i == S_FAST3D && !(HW.on && HW.directOk)) && !(i == S_TOUCH && !touch::possible()) && !(i == S_GUN && !GUN.device)) items.push_back(i);
     const int n = (int)items.size(), pw = 560, rowH = 52;
     int sel = 0;
     while (appletMainLoop()) {
@@ -2934,6 +2948,7 @@ static void settingsMenu() {
                 case S_FAST3D: G.fast3d = !G.fast3d; break;
                 case S_FPS: G.fps = !G.fps; break;
                 case S_HOTKEYS: G.hotkeys = !G.hotkeys; break;
+                case S_TOUCH: G.touch = !G.touch; break;
                 case S_GUN:
                     G.gun = !G.gun;
                     retro_set_controller_port_device(GUN.port, G.gun ? GUN.device : P.padDevice[GUN.port]);
@@ -2960,6 +2975,7 @@ static void settingsMenu() {
                 case S_FAST3D: label = "3D output"; val = G.fast3d ? "Fast" : "Compatible"; about = "Try Compatible if the picture is wrong or missing."; break;
                 case S_FPS: label = "Frame rate"; val = G.fps ? "Shown" : "Hidden"; about = "Shows how fast the game is running, in the corner."; break;
                 case S_HOTKEYS: label = "Rewind and fast-forward"; val = G.hotkeys ? "On" : "Off"; about = TXT_REWIND; break;
+                case S_TOUCH: label = "Touch controls"; val = G.touch ? "On" : "Off"; about = "Touch the screen for buttons. Pressing a real one hides them."; break;
                 case S_GUN: label = "Light gun"; val = G.gun ? "On" : "Off"; about = "For games made for a light gun."; break;
             }
             if (r == sel) { val = "\xe2\x80\xb9  " + val + "  \xe2\x80\xba"; help = about; }
@@ -3369,6 +3385,7 @@ int main(int argc, char** argv) {
     P.ren = SDL_CreateRenderer(P.win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
 #endif
     openFonts();
+    touch::init();
 
     {
         std::string own = SD("sdmc:/config/lumrift-comet/system");
@@ -3550,13 +3567,15 @@ int main(int argc, char** argv) {
             }
             if (phonepad::running())
                 for (int i = 1; i < 4; i++) P.held[i] |= phonepad::held(i);  // phones are players 2-4
+            const bool touchMenu = touch::play(P.held[0], P.sticks[0]);
             if (TV.on && !tvInput()) break;
             aimUpdate();
             uint64_t combo = HidNpadButton_Plus | HidNpadButton_Minus;
-            if ((P.held[0] & combo) == combo) {
+            if ((P.held[0] & combo) == combo || (touchMenu && !tvWatching())) {
                 rumbleApply(true);
                 PERF.skip = true;
                 if (pauseMenu() == MENU_QUIT) break;
+                touch::lift();
                 continue;
             }
             g_netFrame = false;
@@ -3683,6 +3702,7 @@ int main(int argc, char** argv) {
                 hwPresentDirect();
             } else {
                 drawGame();
+                touch::draw();
                 drawToast();
                 drawBanner();
                 drawCrosshair();
