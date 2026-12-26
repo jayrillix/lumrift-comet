@@ -32,7 +32,6 @@ namespace {
 rc_client_t* client = nullptr;
 rc_libretro_memory_regions_t memory{};
 std::atomic<bool> memoryReady{false}, gameLoaded{false};
-std::atomic<bool> memoryWanted{false};  // the game's achievements loaded: map its memory on the game's own thread
 std::atomic<int> inFlight{0};
 uint32_t consoleId = 0;
 
@@ -77,8 +76,18 @@ void coreMemoryInfo(uint32_t id, rc_libretro_core_memory_info_t* info) {
     info->size = retro_get_memory_size(id);
 }
 
-uint32_t readMemory(uint32_t address, uint8_t* buffer, uint32_t n, rc_client_t*) {
-    if (!memoryReady) return 0;
+// Only ever called on the game's own thread, between frames (rc_client_set_allow_background_memory_reads): asking the
+// emulator for its memory from a network thread can catch it mid-frame (N64 crashed). rcheevos first reads while it's
+// still loading the game, to check every address: an achievement whose address gives nothing is switched off for good,
+// so the memory has to be there from that very first read.
+uint32_t readMemory(uint32_t address, uint8_t* buffer, uint32_t n, rc_client_t* c) {
+    if (!memoryReady) {
+        const rc_client_game_t* g = rc_client_get_game_info(c);
+        if (!g) return 0;
+        consoleId = g->console_id;
+        rc_libretro_memory_init(&memory, haveMap ? &mapCopy : nullptr, coreMemoryInfo, consoleId);
+        memoryReady = true;
+    }
     return rc_libretro_memory_read(&memory, address, buffer, n);
 }
 
@@ -156,10 +165,6 @@ void onGameLoaded(int result, const char* error, rc_client_t* c, void*) {
         return;
     }
     const rc_client_game_t* g = rc_client_get_game_info(c);
-    if (g) consoleId = g->console_id;
-    // This runs on a network thread: asking the emulator for its memory from here can catch it
-    // mid-frame (N64 crashed), so frame() does it on the game's thread.
-    memoryWanted = true;
     gameLoaded = true;
     rc_client_user_game_summary_t s{};
     rc_client_get_user_game_summary(c, &s);
@@ -220,6 +225,7 @@ void start(const std::string& path, const std::string& ext, const uint8_t* data,
     client = rc_client_create(readMemory, serverCall);
     if (!client) return;
     rc_client_set_event_handler(client, onEvent);
+    rc_client_set_allow_background_memory_reads(client, 0);  // see readMemory
     rc_client_set_hardcore_enabled(client, 0);  // softcore: save states, rewind and cheats stay available
     pending.path = path;
     pending.console = consoleFor(ext);
@@ -229,10 +235,6 @@ void start(const std::string& path, const std::string& ext, const uint8_t* data,
 
 void frame() {
     if (!client) return;
-    if (memoryWanted.exchange(false)) {
-        rc_libretro_memory_init(&memory, haveMap ? &mapCopy : nullptr, coreMemoryInfo, consoleId);
-        memoryReady = true;
-    }
     rc_client_do_frame(client);
 }
 

@@ -1236,7 +1236,7 @@ static bool envCb(unsigned cmd, void* data) {
         case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
         case RETRO_ENVIRONMENT_SET_SUBSYSTEM_INFO:
             return true;  // noted, nothing to do (these aren't memory maps: reading them as one crashed N64)
-        case RETRO_ENVIRONMENT_SET_MEMORY_MAPS:
+        case RETRO_ENVIRONMENT_SET_MEMORY_MAPS & ~RETRO_ENVIRONMENT_EXPERIMENTAL:  // (the flag is stripped from cmd above)
             ra::setMemoryMap((const retro_memory_map*)data);
             return true;
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
