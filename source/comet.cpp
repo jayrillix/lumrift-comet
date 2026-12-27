@@ -36,6 +36,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 #include <exception>
 #include <new>
@@ -1401,12 +1402,18 @@ static bool saveState(int slot) {
 
 // Next to the resume point: where it was made ("<game>.auto.from": platform and time), for
 // Lumrift's Continue row ("From your PC"), and a small picture of the moment ("<game>.auto.bmp").
+// While a menu is open the game slides over, so more of it shows beside the panel. How much of the
+// screen the panel covers (panel() below); 0 when there isn't one.
+static int g_covered = 0;
+static float g_coveredK = 0;  // 0 to 1 while the panel slides in
 static void drawGame();
 static SDL_Surface* snapshot() {  // a 320x180 picture of the game as it is, without any menu
     int w = 0, h = 0;
     SDL_GetRendererOutputSize(P.ren, &w, &h);
     if (w <= 0 || h <= 0) return nullptr;
+    const int covered = std::exchange(g_covered, 0);
     drawGame();
+    g_covered = covered;
     SDL_Surface* full = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
     SDL_Surface* small = SDL_CreateRGBSurfaceWithFormat(0, 320, 180, 32, SDL_PIXELFORMAT_ARGB8888);
     bool ok = full && small && SDL_RenderReadPixels(P.ren, nullptr, SDL_PIXELFORMAT_ARGB8888, full->pixels, full->pitch) == 0 &&
@@ -1801,6 +1808,12 @@ static int rowTall(int h, int least = 64) { return upright() ? std::max(h, least
 namespace touch { static int room(); }  // how much of the bottom of the screen the buttons take
 
 // Where the game goes on the screen, for the chosen Size.
+static int besideMenu(const SDL_Rect& r) {
+    if (!g_covered || upright()) return r.x;
+    const int room = W - g_covered, to = r.w <= room ? g_covered + (room - r.w) / 2 : std::max(r.x, W - r.w);
+    return r.x + (int)((to - r.x) * g_coveredK + .5f);
+}
+
 static SDL_Rect gameRect(int fw, int fh) {
     const int h = H - touch::room();
     int dw, dh;
@@ -1835,6 +1848,7 @@ static void drawGame() {
     SDL_Texture* shown = HW.on ? HW.out : P.tex;
     if (!shown || !lastW) return;
     SDL_Rect dst = gameRect(lastW, lastH);
+    dst.x = besideMenu(dst);
     int dw = dst.w, dh = dst.h;
     // 3D frames are smooth unless Pixel-sharp is asked for; 2D ones sharp unless Smooth is.
     bool smooth = HW.on ? G.screen != SCREEN_ORIGINAL || lastH * 2 > dh : G.screen == SCREEN_SMOOTH;
@@ -1982,6 +1996,8 @@ namespace touch { static void page(int w); static void rowAt(int x, int y, int w
 
 static void panel(int w, std::string title, const std::string& sub, float k = 1) {
     touch::page(w);
+    g_covered = w < W ? w : 0;
+    g_coveredK = k;
     fill(0, 0, W, H, {7, 6, 13, (Uint8)(90 * k)});
     const int x = (int)(-w * (1 - k));
     fill(x, 0, w, H, C_BG);
@@ -2004,8 +2020,25 @@ static void panel(int w, std::string title, const std::string& sub, float k = 1)
     text(P.headSmall, "Lumrift", x + PAD + 39, midY(P.headSmall, 42), C_ACCENT);
     TTF_Font* f = P.headFont;
     if (textW(f, title) > w - PAD * 2) f = P.headSmall;
-    textClipped(f, title, x + PAD, midY(f, 79), w - PAD * 2, C_TEXT);
-    textClipped(P.small, sub, x + PAD, midY(P.small, 105), w - PAD * 2, C_DIM);
+    const int room = w - PAD * 2;
+    if (textW(f, title) > room) {  // a long name goes over two lines, and what's under it moves up beside the logo
+        size_t cut = std::string::npos;
+        for (size_t i = title.find(' '); i != std::string::npos; i = title.find(' ', i + 1))
+            if (textW(f, title.substr(0, i)) <= room) cut = i;
+        if (cut != std::string::npos) {
+            std::string rest = title.substr(cut + 1);
+            if (rest.rfind("- ", 0) == 0) rest = rest.substr(2);  // "Turtles IV - Turtles in Time": no dash at the start of a line
+            std::string first = title.substr(0, cut);
+            if (first.size() > 2 && first.compare(first.size() - 2, 2, " -") == 0) first.resize(first.size() - 2);
+            text(f, first, x + PAD, midY(f, 74), C_TEXT);
+            textClipped(f, rest, x + PAD, midY(f, 103), room, C_TEXT);
+            const int from = PAD + 39 + textW(P.headSmall, "Lumrift") + 24, sw = std::min(textW(P.small, sub), w - PAD - from);
+            textClipped(P.small, sub, x + w - PAD - sw, midY(P.small, 42), sw, C_DIM);
+            return;
+        }
+    }
+    textClipped(f, title, x + PAD, midY(f, 79), room, C_TEXT);
+    textClipped(P.small, sub, x + PAD, midY(P.small, 105), room, C_DIM);
 }
 
 // One row: a purple button when it's the chosen one. y is its top. Returns the colour its text should be.
@@ -3821,7 +3854,9 @@ int main(int argc, char** argv) {
             if ((P.held[0] & combo) == combo || (touchMenu && !tvWatching())) {
                 rumbleApply(true);
                 PERF.skip = true;
-                if (pauseMenu() == MENU_QUIT) break;
+                const MenuResult chose = pauseMenu();
+                g_covered = 0;  // the game goes back to the middle
+                if (chose == MENU_QUIT) break;
                 touch::lift();
                 continue;
             }
