@@ -2377,6 +2377,7 @@ static void drawFpsGL(int x, int y, int cell, int ph) {
 }
 
 // A 3D frame straight to the screen: copied on the GPU from the core's framebuffer, then shown.
+namespace touchgl { static void draw(int pw, int ph, float k, int ox, int oy); }
 static void hwPresentDirect() {
     static bool interval = false;
     if (!interval) {  // the core's context presents now: it waits for the display like SDL's does
@@ -2443,6 +2444,7 @@ static void hwPresentDirect() {
         DG.disable(GL_SCISSOR_TEST);
     }
 
+    touchgl::draw(pw, ph, k, ox, oy);
     DG.bindFb(GL_READ_FRAMEBUFFER, (GLuint)readFb);
     DG.bindFb(GL_DRAW_FRAMEBUFFER, (GLuint)drawFb);
     DG.scissor(box[0], box[1], box[2], box[3]);
@@ -2453,6 +2455,7 @@ static void hwPresentDirect() {
 }
 
 #include "touch.h"  // buttons on the screen, and tapping in the menus
+#include "touchgl.h"  // the same buttons over 3D games
 
 // --- pause menu ------------------------------------------------------------------------------
 enum MenuResult { MENU_RESUME, MENU_QUIT };
@@ -2654,7 +2657,7 @@ static void drawBanner() {
 // only SDL gives (scanlines): that frame goes the old way.
 static bool overlayWanted() {
     Uint32 now = SDL_GetTicks();
-    return (P.toast[0] && now <= P.toastUntil) || now <= BANNER.until || ra::hasMessage() || touch::shown() || G.screen == SCREEN_SCANLINES;
+    return (P.toast[0] && now <= P.toastUntil) || now <= BANNER.until || ra::hasMessage() || (touch::shown() && !touchgl::ready()) || G.screen == SCREEN_SCANLINES;
 }
 
 static void achievementsMenu() {
@@ -3952,6 +3955,7 @@ int main(int argc, char** argv) {
                 drawCrosshair();
                 drawFps();
                 SDL_RenderPresent(P.ren);
+                if (HW.on && HW.directOk && touch::shown()) touchgl::make();  // from the next frame, straight to the screen
             }
 #ifdef COMET_PC
             paceFrame();

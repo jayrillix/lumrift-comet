@@ -212,7 +212,15 @@ static void plate(float x, float y, float w, float h, float r, bool on) {
     roundFill((int)(x - w / 2) + 2, (int)(y - h / 2) + 2, (int)w - 4, (int)h - 4, (int)r - 2, {24, 16, 44, (Uint8)(SET.look == 0 ? 50 : SET.look == 2 ? 225 : 120)});
 }
 
-static void draw(bool preview = false) {
+// The part of a stick that moves.
+static bool stickMoved(int s) { return g_sx[s] != 0 || g_sy[s] != 0; }
+static void capAt(int s, float x, float y, bool on) {
+    const float cap = (s ? g_stick2 : g_stick).r * 0.95f;
+    plate(x, y, cap, cap, cap / 2, on);
+    if (s && !strcmp(COMET_CORE, "mupen64plus_next")) label("C", x, y, {244, 238, 255, (Uint8)(SET.look == 0 ? 120 : SET.look == 2 ? 240 : 190)});
+}
+
+static void draw(bool preview = false, bool caps = true) {
     if (!shown() && !preview) return;
     layout();
     if (!preview && room()) {  // the night sky the menus have, under the game
@@ -248,9 +256,7 @@ static void draw(bool preview = false) {
         const Round& r = s ? g_stick2 : g_stick;
         if (!r.on) continue;
         plate(r.x, r.y, r.r * 2, r.r * 2, r.r, false);
-        const float cap = r.r * 0.95f;
-        plate(r.x + g_sx[s] * r.r * 0.5f, r.y + g_sy[s] * r.r * 0.5f, cap, cap, cap / 2, g_sx[s] != 0 || g_sy[s] != 0);
-        if (s && !strcmp(COMET_CORE, "mupen64plus_next")) label("C", r.x + g_sx[s] * r.r * 0.5f, r.y + g_sy[s] * r.r * 0.5f, quiet);
+        if (caps) capAt(s, r.x + g_sx[s] * r.r * 0.5f, r.y + g_sy[s] * r.r * 0.5f, stickMoved(s));
     }
     for (const Button& b : g_buttons) {
         const bool on = g_pressed & b.nx;
