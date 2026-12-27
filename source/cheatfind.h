@@ -23,6 +23,15 @@ static bool coreIs(std::initializer_list<const char*> names) {
     for (const char* n : names) if (!strcmp(COMET_CORE, n)) return true;
     return false;
 }
+// The cheat devices each console really had, for the menu. Empty: it never had one (codes and the finder still work).
+static const char* cheatDevices() {
+    if (coreIs({"pcsx_rearmed", "mupen64plus_next", "sameboy", "lumrift_gb"})) return "GameShark";
+    if (coreIs({"mgba", "yabause", "flycast"})) return "GameShark, Action Replay";
+    if (coreIs({"snes9x"})) return "Game Genie, Pro Action Replay";
+    if (coreIs({"fceumm", "lumrift_nes"})) return "Game Genie";
+    if (coreIs({"genesis_plus_gx", "picodrive"})) return "Game Genie, Action Replay";
+    return "";
+}
 static bool isGameBoy() { return coreIs({"sameboy", "lumrift_gb"}); }
 
 static uint8_t* memoryAt(unsigned id, size_t off) {

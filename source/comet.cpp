@@ -2513,7 +2513,7 @@ static bool typeCode(std::string& out) {
         if ((down & HidNpadButton_Plus) && !out.empty()) return true;
         drawGame();
         const int pw = fitW(760), size = (pw - PAD * 2) / cols;
-        panel(pw, "Enter a code", "GameShark, Action Replay, Game Genie. A + joins two parts");
+        panel(pw, "Enter a code", std::string(cheatDevices()) + (*cheatDevices() ? ". " : "") + "A + joins two parts");
         roundFill(PAD, TOP, pw - PAD * 2, 60, 10, C_CARD);
         const std::string show = textW(P.ui, out) > pw - PAD * 2 - 40 ? "..." + out.substr(out.size() - 24) : out;
         text(P.ui, show + "_", PAD + 16, midY(P.ui, TOP + 30), C_TEXT);
@@ -2612,10 +2612,10 @@ static void cheatMenu() {
         drawGame();
         int on = 0;
         for (auto& c : CHEATS) on += c.on;
-        panel(pw, "Cheats & GameShark", n > 2 ? std::to_string(n - 2) + (n == 3 ? " code, " : " codes, ") + std::to_string(on) + " on" : "No codes for this game yet");
+        panel(pw, "Cheats", n > 2 ? std::to_string(n - 2) + (n == 3 ? " code, " : " codes, ") + std::to_string(on) + " on" : "No codes for this game yet");
         for (int r = 0; r < rows && scroll + r < n; r++) {
             const int i = scroll + r, y = TOP + r * rowH;
-            if (i == 0) row(0, y, pw, rowH - 4, i == sel, "Enter a code", "GameShark, Action Replay...");
+            if (i == 0) row(0, y, pw, rowH - 4, i == sel, "Enter a code", cheatDevices());
             else if (i == 1) row(0, y, pw, rowH - 4, i == sel, "Cheat finder", "Search the game's memory");
             else { const Cheat& c = CHEATS[i - 2]; row(0, y, pw, rowH - 4, i == sel, c.desc.empty() ? c.code : c.desc, c.on ? "On" : "Off", c.on); }
         }
@@ -3284,7 +3284,7 @@ static MenuResult pauseMenu() {
         vals[M_CHEATS] = CHEATS.empty() ? "None" : on ? std::to_string(on) + " on" : std::to_string(CHEATS.size());
         vals[M_CONTROLS] = RM.game ? "This game's layout" : RM.custom ? "Custom" : G.swapAB ? "A and B swapped" : "";
         vals[M_ACHIEVEMENTS] = ra::active() ? ra::summary() : "Off";
-        static const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "Time machine", "Settings", "Controls", "Cheats & GameShark",
+        static const char* labels[M_COUNT] = {"Resume", "Save state", "Load state", "Time machine", "Settings", "Controls", "Cheats",
                                               "Achievements", "Report a problem", "Reset game", "Quit to Lumrift"};
         int y = TOP - 2;
         for (int i = 0; i < M_COUNT; i++) {
