@@ -38,6 +38,11 @@ if [ ! -d rc ]; then
     echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt
 fi
 
+# SameBoy turns its start-up programs into C with hexdump, which the build image doesn't have.
+if [ "$name" = sameboy ] && ! command -v hexdump > /dev/null; then
+    { apt-get update && { apt-get install -y bsdextrautils || apt-get install -y bsdmainutils; }; } > /tmp/apt.log 2>&1 || fail "hexdump couldn't be installed" /tmp/apt.log
+fi
+
 # The core at the exact commit cores.list gives it, with Comet's patches (same as the PC build).
 bash fetch-core.sh "$name" "$repo" "$sha"
 cd "core-src/$sub"
