@@ -3,7 +3,7 @@
 # commit here changes. tools/update-core.sh <name> moves one to the newest commit.
 # name | GitHub repo | commit | folder with the libretro makefile | make args | cmake args  (# comment)
 fceumm | libretro/libretro-fceumm | fb919fb6fa881aaa6279b765d480220579e5c606 | .  # NES
-snes9x | libretro/snes9x | af870e0e46e02c64818d02db221040cc06d4aafc | libretro  # SNES (Riftplay; Lumrift's own engine plays it otherwise)
+snes9x | libretro/snes9x | af870e0e46e02c64818d02db221040cc06d4aafc | libretro  # SNES (built into Lumrift)
 genesis_plus_gx | libretro/Genesis-Plus-GX | 51348f65738b0c75f4b8b4488fbc67645e3769af | .  # Master System, Genesis, Game Gear, Sega CD
 picodrive | libretro/picodrive | 1890c2932234c9d30f4cd3851d02228baae8f09e | .  # 32X
 pcsx_rearmed | libretro/pcsx_rearmed | 739260736b4d6ab22921ffd2391762476199c434 | .  # PlayStation
@@ -33,3 +33,18 @@ retro8 | Jakz/retro8 | ecee6594c5b953966ee0515f3edac4032c7ed40f | .  # PICO-8
 prboom | libretro/libretro-prboom | ab781e69a8bdb1e8b086df960b09a786f69850f1 | .  # Doom
 tyrquake | libretro/tyrquake | 956701d7ddddeb57f3ace660482c053c78c07418 | .  # Quake
 nxengine | libretro/nxengine-libretro | fd1c0686f8b4c0aea9b5addbc077e3ad7da23bb7 | .  # Cave Story
+# Built into Lumrift: they come with it, instead of from the Store.
+sameboy | libretro/SameBoy | aa158a889a48b538a0302873704a34577c8eb67d | libretro  # Game Boy, Game Boy Color
+mgba | libretro/mgba | 0756cfb071bf1031b60777cfa02efa360a015c32 | . |  | -DLIBMGBA_ONLY=ON -DBUILD_LIBRETRO=ON  # Game Boy Advance
+handy | libretro/libretro-handy | bc55d462f0b2d6b073ea93dc552ebd73cec60fd1 | .  # Atari Lynx
+gw | libretro/gw-libretro | 864cffd1a73acfecc79c9e9daec9f45d71b44efd | .  # Game & Watch
+np2kai | AZO234/NP2kai | 5939e0c6d5985c4c08fc70f289a83290e5d3e6f7 | sdl | NP2KAI_VERSION=lumrift NP2KAI_HASH=lumrift CXX_VER=-std=gnu++17  # PC-98
+tic80 | nesbox/TIC-80 | 3f80fb39cdb07e1d4d71ec631edae0b6dc94dd21 | . |  | -DBUILD_LIBRETRO=ON -DBUILD_SDL=OFF -DBUILD_SOKOL=OFF -DBUILD_PLAYER=OFF -DBUILD_EDITORS=OFF -DBUILD_SURF=OFF -DBUILD_TOOLS=OFF -DBUILD_DEMO_CARTS=OFF  # TIC-80
+# Were played with RetroArch.
+prosystem | libretro/prosystem-libretro | 8a88014287c7a01cd568067e5a557d0a2b2a051f | .  # Atari 7800
+mednafen_vb | libretro/beetle-vb-libretro | 3d8052cfee21bf3987545edc684c37f150155d4f | .  # Virtual Boy
+opera | libretro/opera-libretro | ad9d717a44076282f059830ddf52f716bbd844d2 | .  # 3DO
+yabause | libretro/yabause | 80f30ebb54f5799b5eab577cef4fffb94c9f5ece | yabause/src/libretro  # Saturn
+fbneo | libretro/FBNeo | 463c546b4d200d5c6b56139b1dd04a1cfea9ed4e | src/burner/libretro  # Arcade, Neo Geo
+mame2003_plus | libretro/mame2003-plus-libretro | 1313f4acfbc68fb050362e70f64650467f23dab6 | .  # Arcade (MAME 2003)
+vice_x64 | libretro/vice-libretro | cd72607de795d70fee50b77b8ada053c7847ef55 | . | EMUTYPE=x64  # Commodore 64

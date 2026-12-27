@@ -3580,8 +3580,10 @@ int main(int argc, char** argv) {
         else if (game.empty()) game = a;
     }
 #ifdef COMET_PC
-    if (corePath.empty() && argc > 0) corePath = coreBeside(argv[0]);  // <core>_libretro next to a program called <core>
-    if (g_builtIn = std::string(argv[0]).find("lumrift") != std::string::npos && corePath == coreBeside(argv[0]) && !corePath.empty(); g_builtIn) g_engineDir = SD("sdmc:/config/lumrift");
+    if (corePath.empty() && argc > 0) {  // a program called <core> with <core>_libretro next to it: built into Lumrift
+        corePath = coreBeside(argv[0]);
+        if (!corePath.empty()) { g_builtIn = true; g_engineDir = SD("sdmc:/config/lumrift"); }
+    }
     std::string coreErr;
     bool coreOk = !corePath.empty() && coreLoad(corePath, coreErr);
     if (corePath.empty()) coreErr = "No emulator core was given. Start games from Lumrift.";

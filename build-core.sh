@@ -42,10 +42,17 @@ fi
 bash fetch-core.sh "$name" "$repo" "$sha"
 cd "core-src/$sub"
 if [ -n "${CORE_CMAKE:-}" ]; then
-    # CMake cores (Flycast): devkitPro's Switch toolchain plus the core's own options
+    # CMake cores: devkitPro's Switch toolchain plus the core's own options. mGBA brings its own
+    # toolchain file, TIC-80 expects its folder to be called build, and both need newlib's help.
+    tool="$DEVKITPRO/cmake/Switch.cmake"; bdir=build-nx; more=(); shim=""
+    case "$name" in
+        mgba) tool=src/platform/switch/CMakeToolchain.txt; more=(-DNSWITCH=ON); shim="-D_GNU_SOURCE -include $root/patches/switch-cmake.h" ;;
+        tic80) bdir=build; shim="-D_GNU_SOURCE -include $root/patches/switch-cmake.h -D__SWITCH__" ;;
+    esac
+    [ -z "$shim" ] || more+=("-DLIBRETRO_STATIC=ON" "-DCMAKE_C_FLAGS=$shim" "-DCMAKE_C_FLAGS_RELEASE=-O2 -DNDEBUG $shim")
     # shellcheck disable=SC2086
-    { cmake -S . -B build-nx -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" -DCMAKE_BUILD_TYPE=Release $CORE_CMAKE \
-        && cmake --build build-nx -j"$(nproc)"; } > /tmp/core.log 2>&1 || fail "core build failed" /tmp/core.log
+    { cmake -S . -B "$bdir" -DCMAKE_TOOLCHAIN_FILE="$tool" -DCMAKE_BUILD_TYPE=Release $CORE_CMAKE "${more[@]}" \
+        && cmake --build "$bdir" -j"$(nproc)"; } > /tmp/core.log 2>&1 || fail "core build failed" /tmp/core.log
 else
     mk=(make)
     [ -f Makefile.libretro ] && mk=(make -f Makefile.libretro)
@@ -53,6 +60,7 @@ else
     "${mk[@]}" platform=libnx -j"$(nproc)" $extra > /tmp/core.log 2>&1 || fail "core build failed" /tmp/core.log
 fi
 lib=$(find . -name "*_libretro_libnx.a" | head -n 1)
+[ -n "$lib" ] || [ -z "${CORE_CMAKE:-}" ] || lib=$(find "$bdir" -name "*libretro*.a" | head -n 1)
 [ -n "$lib" ] || fail "no _libretro_libnx.a produced" /tmp/core.log
 cp "$lib" "$root/core-$name.a"
 cd "$root"
