@@ -1365,6 +1365,8 @@ static void saveSram() {
     writeFile(sramPath(), p, n);
 }
 
+#include "fromretroarch.h"  // saves from RetroArch, copied the first time
+
 // The save state buffer is made once, near the start (stateBuffer() after the first frames),
 // and kept: by the time a player quits, a big game can have used nearly all the memory, and asking
 // for 16 MB then failed and crashed Comet on the way back to Lumrift (Castlevania, Harvest Moon 64).
@@ -3626,6 +3628,7 @@ int main(int argc, char** argv) {
     {
         std::string own = SD("sdmc:/config/lumrift-comet/system");
         P.systemDir = exists(own) ? own : SD("sdmc:/retroarch/system");
+        if (!exists(P.systemDir) && exists(SD("sdmc:/retroarch/cores/system"))) P.systemDir = SD("sdmc:/retroarch/cores/system");  // where RetroArch puts it on the Switch
 #ifdef COMET_PC
         if (!exists(own)) {  // on a PC: Comet's own BIOS folder, made on first run
             mkdirs(own);
@@ -3687,6 +3690,7 @@ int main(int argc, char** argv) {
     retro_set_input_state(inputStateCb);
     logLine("core set up");
     retro_get_system_info(&P.sys);
+    const int brought = game.empty() ? 0 : retroarch::bringSaves(game);
     logLine("calling retro_init");
     retro_init();
     logLine("retro_init done");
@@ -3749,6 +3753,7 @@ int main(int argc, char** argv) {
         });
         if (P.audio) SDL_PauseAudioDevice(P.audio, 0);
         loadSram();
+        if (brought) toast("Your RetroArch save is here too");
         loadGameSettings();
         if (G.gun && GUN.device) retro_set_controller_port_device(GUN.port, GUN.device);  // this game's light gun
         if (GUN.device) logLine("light gun available: %s (port %u)%s", GUN.name.c_str(), GUN.port + 1, G.gun ? ", plugged in" : "");
