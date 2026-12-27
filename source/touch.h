@@ -268,7 +268,11 @@ static std::vector<Place> g_rows, g_hints;
 static int g_menuW = 0;
 static std::vector<uint64_t> g_queue;  // buttons still to press, one a frame
 
-static void page(int w) { g_rows.clear(); g_hints.clear(); g_menuW = w; }
+static std::vector<SDL_Rect> g_cells;  // a grid's squares (typing a code)
+static int g_cell = -1;
+static void page(int w) { g_rows.clear(); g_hints.clear(); g_cells.clear(); g_menuW = w; }
+static void cellAt(int x, int y, int w, int h) { g_cells.push_back({x, y, w, h}); }
+static int cell() { const int c = g_cell; g_cell = -1; return c; }
 static void rowAt(int x, int y, int w, int h, bool on) { g_rows.push_back({{x, y, w, h}, on, 0}); }
 static void hintAt(int x, int y, int w, int h, const char* key) {
     static const struct { const char* k; uint64_t nx; } K[] = {{"A", HidNpadButton_A}, {"B", HidNpadButton_B}, {"X", HidNpadButton_X}, {"Y", HidNpadButton_Y},
@@ -305,11 +309,13 @@ static uint64_t menu() {  // the button to press this frame, if any
                 if (SDL_PointInRect(&p, &g_rows[i].r)) at = (int)i;
             }
             for (const Place& h : g_hints) if (SDL_PointInRect(&p, &h.r)) key = h.nx;
+            for (size_t i = 0; i < g_cells.size(); i++) if (SDL_PointInRect(&p, &g_cells[i])) g_cell = (int)i;
             if (key) g_queue.push_back(key);
+            else if (g_cell >= 0) {}
             else if (at >= 0 && on >= 0) {
                 for (int i = on; i != at; i += at > on ? 1 : -1) g_queue.push_back(at > on ? HidNpadButton_Down : HidNpadButton_Up);
                 g_queue.push_back(HidNpadButton_A);
-            } else if (g_rows.empty() && g_hints.empty()) g_queue.push_back(HidNpadButton_A);  // a message
+            } else if (g_rows.empty() && g_hints.empty() && g_cells.empty()) g_queue.push_back(HidNpadButton_A);  // a message
             else if (x > g_menuW) g_queue.push_back(HidNpadButton_B);
         }
     }

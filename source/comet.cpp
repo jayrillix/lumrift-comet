@@ -731,11 +731,13 @@ static void hwReadPending() {
 }
 
 // One emulated frame, whichever way the core draws.
+static void writeCheats();
 static void runCore() {
     static int runs = 0;
     if (runs < 2) logLine(runs == 0 ? "running the first frame" : "second frame");  // traces a crash at the start
     coreContext();
     hwReadPending();
+    writeCheats();
     retro_run();
     if (!g_direct) {
         menuContext();
@@ -894,9 +896,12 @@ static bool remapParse(const std::string& path) {
     return true;
 }
 
+// The built-in players kept a game's layout as "<RetroPad id> = <button bits>": read once, then saved as Comet's own.
+static bool remapFromEngine();
+
 static void remapLoad() {
     remapDefault();
-    RM.game = remapParse(remapGamePath());
+    RM.game = remapParse(remapGamePath()) || remapFromEngine();
     if (!RM.game && !remapParse(remapSystemPath())) remapDefault();
     uint8_t def[16];
     uint16_t t = RM.turbo;
@@ -1089,8 +1094,13 @@ static int16_t inputStateCb(unsigned port, unsigned device, unsigned index, unsi
     return 0;
 }
 
-static void loadOverrides() {
-    FILE* f = fopen((std::string(ROOT) + "/options/" + COMET_CORE + ".opt").c_str(), "r");
+// Comet in place of one of Lumrift's built-in players (switch/lumrift/cores/<core>): it keeps using that player's folder,
+// sdmc:/config/lumrift, for saves, states, cheats, BIOS files and options, so nothing has to move.
+static std::string g_engineDir;
+static bool g_builtIn = false;
+
+static void loadOverrides(const std::string& path) {
+    FILE* f = fopen(path.c_str(), "r");
     if (!f) return;
     char line[512];
     while (fgets(line, sizeof line, f)) {
@@ -1105,6 +1115,8 @@ static void loadOverrides() {
     }
     fclose(f);
 }
+
+#include "cheatfind.h"  // codes Comet writes into memory itself, and the cheat finder
 
 static bool envCb(unsigned cmd, void* data) {
     if (g_traceEnv) logLine("  core request %u", cmd & ~RETRO_ENVIRONMENT_EXPERIMENTAL);
@@ -1242,6 +1254,7 @@ static bool envCb(unsigned cmd, void* data) {
             return true;  // noted, nothing to do (these aren't memory maps: reading them as one crashed N64)
         case RETRO_ENVIRONMENT_SET_MEMORY_MAPS & ~RETRO_ENVIRONMENT_EXPERIMENTAL:  // (the flag is stripped from cmd above)
             ra::setMemoryMap((const retro_memory_map*)data);
+            keepMemoryMap((const retro_memory_map*)data);
             return true;
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
             return true;
@@ -1299,7 +1312,6 @@ static bool envCb(unsigned cmd, void* data) {
 // Riftplay. Its in-game save and resume point stay where that engine keeps them, so there's only
 // ever one of each. Save states made in Comet's menu are still Comet's.
 static std::string g_gameExt;  // the real file type, also for zipped games
-static std::string g_engineDir;
 static std::string sramPath() {
     if (!g_engineDir.empty()) return g_engineDir + "/saves/" + COMET_CORE + "/" + P.gameBase + ".srm";
     return P.saveDir + "/" + P.gameBase + ".srm";
@@ -1307,11 +1319,26 @@ static std::string sramPath() {
 // Slot 0 is ".state", others ".state1".."state9"; slot -1 is the automatic one saved on quit.
 static std::string statePath(int slot) {
     if (slot < 0 && !g_engineDir.empty()) return g_engineDir + "/states/" + COMET_CORE + "/" + P.gameBase + ".auto";
+    if (g_builtIn) return g_engineDir + "/states/" + COMET_CORE + "/" + P.gameBase + ".st" + std::to_string(slot);
     return P.saveDir + "/" + P.gameBase + (slot < 0 ? ".auto" : ".state" + (slot ? std::to_string(slot) : ""));
 }
 
 static std::string gameIniPath() { return std::string(ROOT) + "/games/" + COMET_CORE + "/" + P.gameBase + ".ini"; }
 static std::string remapGamePath() { return std::string(ROOT) + "/games/" + COMET_CORE + "/" + P.gameBase + ".remap"; }
+
+static bool remapFromEngine() {
+    std::vector<uint8_t> d;
+    if (!g_builtIn || !readFile(g_engineDir + "/engine/remaps/" + COMET_CORE + "/" + P.gameBase + ".ini", d)) return false;
+    d.push_back(0);
+    bool any = false;
+    for (char* l = strtok((char*)d.data(), "\r\n"); l; l = strtok(nullptr, "\r\n")) {
+        int id;
+        unsigned long long nx;
+        if (sscanf(l, " %d = %llu", &id, &nx) != 2 || id < 0 || id >= 16) continue;
+        for (int i = 0; i < NBUTTONS; i++) if (BUTTONS[i].nx & nx) { RM.src[id] = (uint8_t)i; any = true; break; }
+    }
+    return any;
+}
 
 static void saveGameSettings() {
     mkdirs(std::string(ROOT) + "/games/" + COMET_CORE);
@@ -1648,10 +1675,13 @@ SDL_atomic_t& TimeMachine::TM_busy() { return TMACHINE.busy; }
 struct Cheat {
     std::string desc, code;
     bool on = false;
+    std::vector<Poke> pokes;  // what Comet writes itself (cheatfind.h)
+    std::string rest;         // what the emulator gets
 };
 static std::vector<Cheat> CHEATS;
 
-static std::string cheatPath() { return std::string(ROOT) + "/cheats/" + COMET_CORE + "/" + P.gameBase + ".cht"; }
+static std::string cheatDir() { return (g_builtIn ? g_engineDir : std::string(ROOT)) + "/cheats/" + COMET_CORE; }
+static std::string cheatPath() { return cheatDir() + "/" + P.gameBase + ".cht"; }
 
 static std::string chtValue(const std::string& line) {
     size_t eq = line.find('=');
@@ -1664,7 +1694,14 @@ static std::string chtValue(const std::string& line) {
 static void applyCheats() {
     retro_cheat_reset();
     for (size_t i = 0; i < CHEATS.size(); i++)
-        if (CHEATS[i].on) retro_cheat_set((unsigned)i, true, CHEATS[i].code.c_str());
+        if (CHEATS[i].on && !CHEATS[i].rest.empty()) retro_cheat_set((unsigned)i, true, CHEATS[i].rest.c_str());
+}
+// Before every frame, like a GameShark. Not with a friend: both games have to stay the same.
+static void writeCheats() {
+    if (g_netFrame) return;
+    for (const Cheat& c : CHEATS)
+        if (c.on) for (const Poke& k : c.pokes)
+            if (uint8_t* b = k.ram ? memoryAt(RETRO_MEMORY_SYSTEM_RAM, k.addr) : gameAddress(k.addr)) *b = k.value;
 }
 
 static void loadCheats() {
@@ -1680,11 +1717,16 @@ static void loadCheats() {
         if (sscanf(l.c_str(), "cheat%d_%31[a-z]", &idx, field) != 2 || idx < 0 || idx > 9999) continue;
         if (!strcmp(field, "desc")) byIndex[idx].desc = chtValue(l);
         else if (!strcmp(field, "code")) byIndex[idx].code = chtValue(l);
+        else if (!strcmp(field, "enable")) byIndex[idx].on = !strncasecmp(chtValue(l).c_str(), "true", 4);
     }
     fclose(f);
     for (auto& kv : byIndex)
-        if (!kv.second.code.empty()) CHEATS.push_back(kv.second);
+        if (!kv.second.code.empty()) {
+            readCode(kv.second.code, kv.second.pokes, kv.second.rest);
+            CHEATS.push_back(kv.second);
+        }
     if (FILE* on = fopen((cheatPath() + ".on").c_str(), "r")) {
+        for (Cheat& c : CHEATS) c.on = false;  // the choices made here win over the file's
         int i;
         while (fscanf(on, "%d", &i) == 1)
             if (i >= 0 && i < (int)CHEATS.size()) CHEATS[i].on = true;
@@ -1698,6 +1740,24 @@ static void saveCheatsOn() {
     for (size_t i = 0; i < CHEATS.size(); i++)
         if (CHEATS[i].on) s += std::to_string(i) + "\n";
     writeFile(cheatPath() + ".on", s.data(), s.size());
+}
+// A new code goes at the end, so the on/off list still counts right.
+static void addCheat(const std::string& desc, const std::string& code) {
+    Cheat c;
+    c.desc = desc;
+    c.code = code;
+    c.on = true;
+    readCode(code, c.pokes, c.rest);
+    CHEATS.push_back(c);
+    std::string b = "cheats = " + std::to_string(CHEATS.size()) + "\n\n";
+    for (size_t i = 0; i < CHEATS.size(); i++) {
+        const std::string k = "cheat" + std::to_string(i) + "_";
+        b += k + "desc = \"" + CHEATS[i].desc + "\"\n" + k + "code = \"" + CHEATS[i].code + "\"\n" + k + "enable = " + (CHEATS[i].on ? "true" : "false") + "\n\n";
+    }
+    mkdirs(cheatDir());
+    writeFile(cheatPath(), b.data(), b.size());
+    saveCheatsOn();
+    applyCheats();
 }
 
 // --- drawing ---------------------------------------------------------------------------------
@@ -2431,23 +2491,118 @@ static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
 }
 
 // Cheat list: A turns a code on or off, B goes back.
-static void cheatMenu() {
-    int sel = 0, scroll = 0;
-    const int rows = 10;
-    int rowH = 50, pw = 760;
+// Typing a code: letters and numbers in a grid, so it works with a controller, a finger or a keyboard's arrows alike.
+static bool typeCode(std::string& out) {
+    static const char KEYS[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ:-+?";
+    const int n = (int)sizeof KEYS, cols = 8;  // the last one is Done
+    int sel = 0;
+    out.clear();
     while (appletMainLoop()) {
         uint64_t down;
         readButtons(&down);
-        rowH = rowTall(50);
-        pw = fitW(760);
-        int n = (int)CHEATS.size();
+        const int tapped = touch::cell();
+        if (tapped >= 0) { sel = tapped; down = HidNpadButton_A; }
+        if (down & HidNpadButton_B) { if (out.empty()) return false; out.pop_back(); }
+        if (down & HidNpadButton_AnyLeft) sel = (sel + n - 1) % n;
+        if (down & HidNpadButton_AnyRight) sel = (sel + 1) % n;
+        if (down & HidNpadButton_AnyUp) sel = sel >= cols ? sel - cols : n - 1;
+        if (down & HidNpadButton_AnyDown) sel = sel == n - 1 ? 0 : std::min(sel + cols, n - 1);
+        if ((down & HidNpadButton_A) && sel == n - 1) { if (!out.empty()) return true; }
+        else if ((down & HidNpadButton_A) && out.size() < 60) out += KEYS[sel];
+        if ((down & HidNpadButton_X) && out.size() < 60) out += ' ';
+        if ((down & HidNpadButton_Plus) && !out.empty()) return true;
+        drawGame();
+        const int pw = fitW(760), size = (pw - PAD * 2) / cols;
+        panel(pw, "Enter a code", "GameShark, Action Replay, Game Genie. A + joins two parts");
+        roundFill(PAD, TOP, pw - PAD * 2, 60, 10, C_CARD);
+        const std::string show = textW(P.ui, out) > pw - PAD * 2 - 40 ? "..." + out.substr(out.size() - 24) : out;
+        text(P.ui, show + "_", PAD + 16, midY(P.ui, TOP + 30), C_TEXT);
+        for (int i = 0; i < n; i++) {
+            const int x = PAD + i % cols * size, y = TOP + 84 + i / cols * 68;
+            const SDL_Color c = i == sel ? C_INK : C_TEXT;
+            const int w = i == n - 1 ? size * cols - 6 : size - 6;
+            roundFill(x, y, w, 62, 10, i == sel ? C_ACCENT : C_CARD);
+            text(P.ui, i == n - 1 ? "Done" : std::string(1, KEYS[i]), x + w / 2, midY(P.ui, y + 31), c, true);
+            touch::cellAt(x, y, w, 62);
+        }
+        hints({{"A", "Type"}, {"B", out.empty() ? "Back" : "Delete"}, {"X", "Space"}, {"+", "Done"}});
+        SDL_RenderPresent(P.ren);
+    }
+    return false;
+}
+
+static void finderMenu() {
+    static const char* const OPS[] = {"It's this number now", "It went down", "It went up", "It stayed the same", "It changed"};
+    enum { R_VALUE = 0, R_OPS = 1, R_AGAIN = 6, R_FIXED = 7, MOST = 6 };
+    int sel = 0;
+    while (appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        const int list = FIND.active && FIND.hits.size() <= MOST ? (int)FIND.hits.size() : 0, n = R_FIXED + list;
+        sel = std::min(sel, n - 1);
         if (down & HidNpadButton_B) break;
-        if (n && (down & HidNpadButton_AnyUp)) sel = (sel + n - 1) % n;
-        if (n && (down & HidNpadButton_AnyDown)) sel = (sel + 1) % n;
-        if (n && (down & HidNpadButton_L)) sel = std::max(0, sel - rows);
-        if (n && (down & HidNpadButton_R)) sel = std::min(n - 1, sel + rows);
-        if (n && (down & HidNpadButton_A)) {
-            CHEATS[sel].on = !CHEATS[sel].on;
+        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
+        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        const int by = down & (HidNpadButton_L | HidNpadButton_R) ? 10 : 1;
+        if (sel == R_VALUE && (down & (HidNpadButton_AnyRight | HidNpadButton_R | HidNpadButton_A))) FIND.value = (FIND.value + by) & 255;
+        if (sel == R_VALUE && (down & (HidNpadButton_AnyLeft | HidNpadButton_L))) FIND.value = (FIND.value - by) & 255;
+        if ((down & HidNpadButton_A) && sel >= R_OPS && sel < R_AGAIN && !findStep((FindOp)(sel - R_OPS))) toast("This system doesn't share its memory, so it can't be searched");
+        if ((down & HidNpadButton_A) && sel == R_AGAIN) { FIND.active = false; FIND.hits.clear(); FIND.before.clear(); }
+        if ((down & HidNpadButton_A) && sel >= R_FIXED && sel - R_FIXED < list) {
+            char code[40], name[60];
+            snprintf(code, sizeof code, "ram:%X=%02X", (unsigned)FIND.hits[sel - R_FIXED], FIND.value);
+            snprintf(name, sizeof name, "Found: always %d", FIND.value);
+            addCheat(name, code);
+            toast("Locked at %d. It's in your cheats", FIND.value);
+        }
+        drawGame();
+        const int pw = fitW(760), rowH = upright() ? 64 : 38;
+        panel(pw, "Cheat finder", !FIND.active ? "Search, play a little, then search again" : FIND.hits.empty() ? "Nothing fits. Start again" :
+              std::to_string(FIND.hits.size()) + (FIND.hits.size() == 1 ? " possible place" : " possible places"));
+        for (int i = 0; i < R_FIXED + list; i++) {
+            std::string label, val;
+            char b[60];
+            if (i == R_VALUE) { label = "Number to look for, or lock to"; val = "\xe2\x80\xb9 " + std::to_string(FIND.value) + " \xe2\x80\xba"; }
+            else if (i < R_AGAIN) label = OPS[i - R_OPS];
+            else if (i == R_AGAIN) label = "Start again";
+            else {
+                const uint8_t* m = memoryAt(RETRO_MEMORY_SYSTEM_RAM, FIND.hits[i - R_FIXED]);
+                snprintf(b, sizeof b, "Lock place %X to %d", (unsigned)FIND.hits[i - R_FIXED], FIND.value);
+                label = b;
+                val = "now " + std::to_string(m ? *m : 0);
+            }
+            row(0, TOP + i * rowH, pw, rowH - 4, i == sel, label, val, i == R_VALUE);
+        }
+        hints({{"A", sel == R_VALUE ? "Up" : "Select"}, {"B", "Back"}, {"L R", "By ten"}});
+        drawToast();
+        SDL_RenderPresent(P.ren);
+    }
+    while (appletMainLoop() && (readButtons(nullptr) & HidNpadButton_B)) SDL_Delay(10);
+}
+
+static void cheatMenu() {
+    int sel = 0, scroll = 0;
+    const int rows = 10;
+    while (appletMainLoop()) {
+        uint64_t down;
+        readButtons(&down);
+        const int rowH = rowTall(50), pw = fitW(760), n = (int)CHEATS.size() + 2;
+        if (down & HidNpadButton_B) break;
+        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
+        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        if (down & HidNpadButton_L) sel = std::max(0, sel - rows);
+        if (down & HidNpadButton_R) sel = std::min(n - 1, sel + rows);
+        if (down & HidNpadButton_A) {
+            std::string code;
+            if (sel == 0) { if (typeCode(code)) {
+                std::vector<Poke> pokes;
+                std::string rest;
+                readCode(code, pokes, rest);
+                if (isGameBoy() && !rest.empty()) toast("That isn't a Game Boy code: 8 letters and numbers, like 01630AC1");
+                else { addCheat(code, code); toast("Added and switched on"); }
+            } continue; }
+            if (sel == 1) { finderMenu(); continue; }
+            CHEATS[sel - 2].on = !CHEATS[sel - 2].on;
             applyCheats();
             saveCheatsOn();
         }
@@ -2457,13 +2612,16 @@ static void cheatMenu() {
         drawGame();
         int on = 0;
         for (auto& c : CHEATS) on += c.on;
-        panel(pw, "Cheats & GameShark", n ? std::to_string(n) + " codes, " + std::to_string(on) + " on" : "No codes for this game");
+        panel(pw, "Cheats & GameShark", n > 2 ? std::to_string(n - 2) + (n == 3 ? " code, " : " codes, ") + std::to_string(on) + " on" : "No codes for this game yet");
         for (int r = 0; r < rows && scroll + r < n; r++) {
-            int i = scroll + r;
-            row(0, TOP + r * rowH, pw, rowH - 4, i == sel, CHEATS[i].desc.empty() ? CHEATS[i].code : CHEATS[i].desc, CHEATS[i].on ? "On" : "Off", CHEATS[i].on);
+            const int i = scroll + r, y = TOP + r * rowH;
+            if (i == 0) row(0, y, pw, rowH - 4, i == sel, "Enter a code", "GameShark, Action Replay...");
+            else if (i == 1) row(0, y, pw, rowH - 4, i == sel, "Cheat finder", "Search the game's memory");
+            else { const Cheat& c = CHEATS[i - 2]; row(0, y, pw, rowH - 4, i == sel, c.desc.empty() ? c.code : c.desc, c.on ? "On" : "Off", c.on); }
         }
         scrollBar(pw, TOP, rows * rowH - 4, scroll, rows, n);
-        hints({{"A", "On/off"}, {"B", "Back"}, {"L R", "Page"}});
+        hints({{"A", sel < 2 ? "Open" : "On/off"}, {"B", "Back"}, {"L R", "Page"}});
+        drawToast();
         SDL_RenderPresent(P.ren);
     }
     while (appletMainLoop() && (readButtons(nullptr) & (HidNpadButton_A | HidNpadButton_B))) SDL_Delay(10);
@@ -3389,6 +3547,20 @@ static void riftWaitScreen() {
     SDL_RenderPresent(P.ren);
 }
 
+#ifdef COMET_PC
+static std::string coreBeside(const char* program) {
+    std::string p = program;
+    const size_t slash = p.find_last_of("/\\"), dot = p.rfind('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.resize(dot);
+#ifdef _WIN32
+    p += "_libretro.dll";
+#else
+    p += "_libretro.so";
+#endif
+    return exists(p) ? p : "";
+}
+#endif
+
 int main(int argc, char** argv) {
     std::string game, ret = DEFAULT_RETURN, corePath, riftUrl, riftName;
     bool resume = false, riftHost = false;
@@ -3408,11 +3580,16 @@ int main(int argc, char** argv) {
         else if (game.empty()) game = a;
     }
 #ifdef COMET_PC
+    if (corePath.empty() && argc > 0) corePath = coreBeside(argv[0]);  // <core>_libretro next to a program called <core>
+    if (g_builtIn = std::string(argv[0]).find("lumrift") != std::string::npos && corePath == coreBeside(argv[0]) && !corePath.empty(); g_builtIn) g_engineDir = SD("sdmc:/config/lumrift");
     std::string coreErr;
     bool coreOk = !corePath.empty() && coreLoad(corePath, coreErr);
     if (corePath.empty()) coreErr = "No emulator core was given. Start games from Lumrift.";
 #endif
 
+#ifndef COMET_PC
+    if (argc > 0 && strstr(argv[0], "/lumrift/cores/")) { g_builtIn = true; g_engineDir = "sdmc:/config/lumrift"; }
+#endif
     plInitialize(PlServiceType_User);
     padConfigureInput(4, HidNpadStyleSet_NpadStandard);
     padInitialize(&P.pads[0], HidNpadIdType_No1, HidNpadIdType_Handheld);  // player 1 also gets handheld mode
@@ -3455,6 +3632,7 @@ int main(int argc, char** argv) {
 #endif
     }
     P.saveDir = std::string(ROOT) + "/saves/" + COMET_CORE;
+    if (g_builtIn) { P.systemDir = g_engineDir + "/system"; P.saveDir = g_engineDir + "/saves/" + COMET_CORE; mkdirs(P.systemDir); mkdirs(g_engineDir + "/cheats/" + COMET_CORE); }
 #ifdef COMET_PC
     if (coreOk)
 #endif
@@ -3493,7 +3671,8 @@ int main(int argc, char** argv) {
     logLine("core file: %s", corePath.c_str());
 #endif
 
-    loadOverrides();
+    if (g_builtIn) loadOverrides(g_engineDir + "/core-options/" + COMET_CORE + ".ini");
+    loadOverrides(std::string(ROOT) + "/options/" + COMET_CORE + ".opt");
 #ifdef COMET_PC
     g_pcLog = [](const char* l) { logLine("%s", l); };
     logLine("setting up the core");
