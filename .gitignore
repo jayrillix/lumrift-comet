@@ -5,7 +5,6 @@ comet-*.nro
 comet-*.nacp
 comet-*.elf
 comet-*.map
-include/libretro.h
 lc/
 lc-src/
 lc-include/

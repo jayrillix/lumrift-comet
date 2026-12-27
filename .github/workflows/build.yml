@@ -38,8 +38,6 @@ jobs:
         include: ${{ fromJSON(needs.list.outputs.cores) }}
     steps:
       - uses: actions/checkout@v4
-      - name: libretro.h
-        run: mkdir -p include && curl -fsSL --retry 5 --retry-all-errors -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
       - name: Build
         env:
           CORE_CMAKE: ${{ matrix.cmake }}
@@ -83,10 +81,8 @@ jobs:
           install: >-
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf make git zip unzip
             mingw-w64-ucrt-x86_64-SDL2 mingw-w64-ucrt-x86_64-SDL2_ttf mingw-w64-ucrt-x86_64-curl mingw-w64-ucrt-x86_64-zlib
-      - name: libretro.h and rcheevos
+      - name: rcheevos
         run: |
-          mkdir -p include
-          curl -fsSL --retry 5 --retry-all-errors -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
           tag=v12.5.0  # pinned: the project is moving its files around, so a newer one needs a look first
           git clone -q --depth 1 --branch "$tag" https://github.com/RetroAchievements/rcheevos rc
           echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt
@@ -131,10 +127,8 @@ jobs:
           apt-get install -y -qq g++ make pkg-config git curl zip patchelf ca-certificates \
               libsdl2-dev libsdl2-ttf-dev libcurl4-openssl-dev zlib1g-dev > /dev/null
       - uses: actions/checkout@v4
-      - name: libretro.h and rcheevos
+      - name: rcheevos
         run: |
-          mkdir -p include
-          curl -fsSL --retry 5 --retry-all-errors -o include/libretro.h https://raw.githubusercontent.com/libretro/RetroArch/master/libretro-common/include/libretro.h
           tag=v12.5.0  # pinned: the project is moving its files around, so a newer one needs a look first
           git clone -q --depth 1 --branch "$tag" https://github.com/RetroAchievements/rcheevos rc
           echo "RetroAchievements/rcheevos $tag" > rc/SOURCE.txt

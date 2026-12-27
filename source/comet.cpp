@@ -2493,7 +2493,33 @@ static void hwPresentDirect() {
 // --- pause menu ------------------------------------------------------------------------------
 enum MenuResult { MENU_RESUME, MENU_QUIT };
 
-static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
+// Holding a direction (or L and R) keeps moving through a list, faster the longer it's held. True while
+// down comes from holding: then a list stops at its ends instead of going round (goUp, goDown).
+static bool g_repeat = false;
+static uint64_t heldRepeat(uint64_t held, bool sideways) {
+    static uint64_t was = 0;
+    static Uint32 since = 0, next = 0, last = 0;
+    const Uint32 now = SDL_GetTicks();
+    const uint64_t dir = held & (HidNpadButton_AnyUp | HidNpadButton_AnyDown | HidNpadButton_L | HidNpadButton_R |
+                                 (sideways ? HidNpadButton_AnyLeft | HidNpadButton_AnyRight : 0));
+    const bool paused = now - last > 300;  // another screen was open in between
+    last = now;
+    if (dir != was || !dir || paused) {
+        was = dir;
+        since = now;
+        next = now + 380;
+        return 0;
+    }
+    if ((Sint32)(now - next) < 0) return 0;
+    const Uint32 t = now - since;
+    next = now + (t < 1000 ? 100 : t < 2200 ? 55 : t < 4000 ? 32 : 16);
+    return dir;
+}
+static int goUp(int sel, int n) { return sel > 0 ? sel - 1 : g_repeat ? 0 : n - 1; }
+static int goDown(int sel, int n) { return sel < n - 1 ? sel + 1 : g_repeat ? n - 1 : 0; }
+
+// sideways: left and right repeat as well (not where they change a setting).
+static uint64_t readButtons(uint64_t* downOut, bool sideways = false) {  // menus: any controller
     orient();
 #ifdef COMET_PC
     SDL_Delay(8);  // menus redraw at about the screen's pace instead of as fast as the PC can
@@ -2521,6 +2547,10 @@ static uint64_t readButtons(uint64_t* downOut) {  // menus: any controller
     enterWas = enter;
     backWas = back;
 #endif
+    g_repeat = false;
+    if (downOut && !down)
+        if (const uint64_t more = heldRepeat(held, sideways)) { down = more; g_repeat = true; }
+    if (down && !g_repeat) heldRepeat(held, sideways);  // a new press starts the wait
     const uint64_t tapped = touch::menu();
     held |= tapped;
     down |= tapped;
@@ -2537,14 +2567,14 @@ static bool typeCode(std::string& out) {
     out.clear();
     while (appletMainLoop()) {
         uint64_t down;
-        readButtons(&down);
+        readButtons(&down, true);
         const int tapped = touch::cell();
         if (tapped >= 0) { sel = tapped; down = HidNpadButton_A; }
         if (down & HidNpadButton_B) { if (out.empty()) return false; out.pop_back(); }
-        if (down & HidNpadButton_AnyLeft) sel = (sel + n - 1) % n;
-        if (down & HidNpadButton_AnyRight) sel = (sel + 1) % n;
-        if (down & HidNpadButton_AnyUp) sel = sel >= cols ? sel - cols : n - 1;
-        if (down & HidNpadButton_AnyDown) sel = sel == n - 1 ? 0 : std::min(sel + cols, n - 1);
+        if (down & HidNpadButton_AnyLeft) sel = goUp(sel, n);
+        if (down & HidNpadButton_AnyRight) sel = goDown(sel, n);
+        if (down & HidNpadButton_AnyUp) sel = sel >= cols ? sel - cols : g_repeat ? sel : n - 1;
+        if (down & HidNpadButton_AnyDown) sel = sel == n - 1 ? (g_repeat ? sel : 0) : std::min(sel + cols, n - 1);
         if ((down & HidNpadButton_A) && sel == n - 1) { if (!out.empty()) return true; }
         else if ((down & HidNpadButton_A) && out.size() < 60) out += KEYS[sel];
         if ((down & HidNpadButton_X) && out.size() < 60) out += ' ';
@@ -2575,12 +2605,12 @@ static void finderMenu() {
     int sel = 0;
     while (appletMainLoop()) {
         uint64_t down;
-        readButtons(&down);
+        readButtons(&down, sel == R_VALUE);
         const int list = FIND.active && FIND.hits.size() <= MOST ? (int)FIND.hits.size() : 0, n = R_FIXED + list;
         sel = std::min(sel, n - 1);
         if (down & HidNpadButton_B) break;
-        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
-        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        if (down & HidNpadButton_AnyUp) sel = goUp(sel, n);
+        if (down & HidNpadButton_AnyDown) sel = goDown(sel, n);
         const int by = down & (HidNpadButton_L | HidNpadButton_R) ? 10 : 1;
         if (sel == R_VALUE && (down & (HidNpadButton_AnyRight | HidNpadButton_R | HidNpadButton_A))) FIND.value = (FIND.value + by) & 255;
         if (sel == R_VALUE && (down & (HidNpadButton_AnyLeft | HidNpadButton_L))) FIND.value = (FIND.value - by) & 255;
@@ -2626,8 +2656,8 @@ static void cheatMenu() {
         readButtons(&down);
         const int rowH = rowTall(50), pw = fitW(760), n = (int)CHEATS.size() + 2;
         if (down & HidNpadButton_B) break;
-        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
-        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        if (down & HidNpadButton_AnyUp) sel = goUp(sel, n);
+        if (down & HidNpadButton_AnyDown) sel = goDown(sel, n);
         if (down & HidNpadButton_L) sel = std::max(0, sel - rows);
         if (down & HidNpadButton_R) sel = std::min(n - 1, sel + rows);
         if (down & HidNpadButton_A) {
@@ -2705,8 +2735,8 @@ static void achievementsMenu() {
         pw = fitW(760);
         int n = (int)list.size();
         if (down & (HidNpadButton_B | HidNpadButton_A)) break;
-        if (n && (down & HidNpadButton_AnyUp)) sel = (sel + n - 1) % n;
-        if (n && (down & HidNpadButton_AnyDown)) sel = (sel + 1) % n;
+        if (n && (down & HidNpadButton_AnyUp)) sel = goUp(sel, n);
+        if (n && (down & HidNpadButton_AnyDown)) sel = goDown(sel, n);
         if (n && (down & HidNpadButton_L)) sel = std::max(0, sel - rows);
         if (n && (down & HidNpadButton_R)) sel = std::min(n - 1, sel + rows);
         if (sel < scroll) scroll = sel;
@@ -2950,8 +2980,8 @@ static void controlsMenu() {
         pw = fitW(760);
         int n = C_FIRST + 16;
         if (down & HidNpadButton_B) break;
-        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
-        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        if (down & HidNpadButton_AnyUp) sel = goUp(sel, n);
+        if (down & HidNpadButton_AnyDown) sel = goDown(sel, n);
         if (down & HidNpadButton_L) sel = std::max(0, sel - rows);
         if (down & HidNpadButton_R) sel = std::min(n - 1, sel + rows);
         bool a = down & HidNpadButton_A;
@@ -3049,7 +3079,7 @@ static bool timeMachineMenu() {
     bool went = false, open = true;
     while (open && appletMainLoop()) {
         uint64_t down;
-        readButtons(&down);
+        readButtons(&down, true);
         if (down & HidNpadButton_B) break;
         if (n && (down & HidNpadButton_AnyLeft)) sel = std::max(0, sel - 1);
         if (n && (down & HidNpadButton_AnyRight)) sel = std::min(n - 1, sel + 1);
@@ -3126,8 +3156,8 @@ static bool reportMenu() {
         uint64_t down;
         readButtons(&down);
         if (down & HidNpadButton_B) break;
-        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
-        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        if (down & HidNpadButton_AnyUp) sel = goUp(sel, n);
+        if (down & HidNpadButton_AnyDown) sel = goDown(sel, n);
         if (down & HidNpadButton_A) {
             std::vector<uint8_t> log;
             readFile(std::string(ROOT) + "/last-run.log", log);
@@ -3172,8 +3202,8 @@ static void settingsMenu() {
         const int pw = fitW(560), rowH = rowTall(52, H >= 1360 ? 64 : 56);
         ra::idle();
         if (down & HidNpadButton_B) break;
-        if (down & HidNpadButton_AnyUp) sel = (sel + n - 1) % n;
-        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % n;
+        if (down & HidNpadButton_AnyUp) sel = goUp(sel, n);
+        if (down & HidNpadButton_AnyDown) sel = goDown(sel, n);
         const int dir = down & (HidNpadButton_AnyRight | HidNpadButton_A) ? 1 : down & HidNpadButton_AnyLeft ? -1 : 0;
         if (dir) {
             switch (items[sel]) {
@@ -3254,8 +3284,8 @@ static MenuResult pauseMenu() {
         uint64_t down;
         readButtons(&down);
         ra::idle();
-        if (down & HidNpadButton_AnyUp) sel = (sel + M_COUNT - 1) % M_COUNT;
-        if (down & HidNpadButton_AnyDown) sel = (sel + 1) % M_COUNT;
+        if (down & HidNpadButton_AnyUp) sel = goUp(sel, M_COUNT);
+        if (down & HidNpadButton_AnyDown) sel = goDown(sel, M_COUNT);
         const int cur = sel;
         bool left = down & HidNpadButton_AnyLeft, right = down & HidNpadButton_AnyRight, a = down & HidNpadButton_A;
         if (down & (HidNpadButton_B | HidNpadButton_Plus)) open = false;
