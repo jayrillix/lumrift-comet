@@ -16,6 +16,11 @@ on:
       symbols:
         description: Optional. List symbols whose names match this pattern (grep -E)
         default: ""
+# Steps made by others are pinned to one exact version, so a changed one can't slip into a release, and a run may only read
+# the repository unless a job says otherwise.
+permissions:
+  contents: read
+
 jobs:
   lookup:
     runs-on: ubuntu-latest

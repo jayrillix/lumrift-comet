@@ -14,11 +14,16 @@ ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
 else
   TARGET := comet
   # Libraries bundled next to it (tools/bundle-libs.sh) are found in lib/, for the Steam Deck.
-  PLATFORM_LIBS := -ldl -lpthread -Wl,-rpath,'$$ORIGIN/lib'
+  PLATFORM_LIBS := -ldl -lpthread -Wl,-rpath,'$$ORIGIN/lib' -pie -Wl,-z,relro,-z,now
 endif
 
 FLAGS := -O2 -Wall -DCOMET_PC -DCOMET_VERSION=\"$(VERSION)\" -DRC_CLIENT_SUPPORTS_HASH -DRC_DISABLE_LUA \
          -Iinclude -Isource -Irc/include -Irc/src $(shell pkg-config --cflags $(PKGS))
+# A bug that writes past the end of something stops the program instead of running someone else's code.
+FLAGS += -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security
+ifneq ($(TARGET),comet.exe)
+FLAGS += -fPIE
+endif
 CXXFLAGS := $(FLAGS) -std=gnu++17
 CFLAGS := $(FLAGS) -std=gnu11 -Wno-unused-function
 

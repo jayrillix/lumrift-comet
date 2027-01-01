@@ -5,6 +5,11 @@ on:
       - ".github/workflows/symbolize.yml"
   workflow_dispatch:
 
+# Steps made by others are pinned to one exact version, so a changed one can't slip into a release, and a run may only read
+# the repository unless a job says otherwise.
+permissions:
+  contents: read
+
 jobs:
   # The cores to build, each at its exact commit: cores.list, shared by the Switch and Windows builds.
   list:
@@ -12,7 +17,7 @@ jobs:
     outputs:
       cores: ${{ steps.read.outputs.cores }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - id: read
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
@@ -37,7 +42,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.list.outputs.cores) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: Build
         env:
           CORE_CMAKE: ${{ matrix.cmake }}
@@ -54,7 +59,7 @@ jobs:
         if: success()
         run: |
           cd core-src && git archive --format=tar.gz --prefix="${{ matrix.name }}-source/" -o "../comet-${{ matrix.name }}-core-source.tar.gz" HEAD
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: success()
         with:
           name: comet-${{ matrix.name }}
@@ -73,8 +78,8 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e  # v2
         with:
           msystem: UCRT64
           update: false
@@ -108,7 +113,7 @@ jobs:
           rm -f $out/SDL3.dll
           ls -la $out
           zip -qr lumrift-comet-windows.zip $out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: comet-windows
           path: lumrift-comet-windows.zip
@@ -126,7 +131,7 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq g++ make pkg-config git curl zip patchelf ca-certificates \
               libsdl2-dev libsdl2-ttf-dev libcurl4-openssl-dev zlib1g-dev > /dev/null
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: rcheevos
         run: |
           tag=v12.5.0  # pinned: the project is moving its files around, so a newer one needs a look first
@@ -145,7 +150,7 @@ jobs:
           bash tools/bundle-libs.sh $out comet
           ldd $out/comet | grep -v "not found" > /dev/null
           zip -qry lumrift-comet-linux-x86_64.zip $out
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: comet-linux
           path: lumrift-comet-linux-x86_64.zip
@@ -166,8 +171,8 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
-      - uses: msys2/setup-msys2@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e  # v2
         with:
           msystem: UCRT64
           update: false
@@ -178,7 +183,7 @@ jobs:
         env:
           CORE_CMAKE: ${{ matrix.cmake }}
         run: bash build-core-win.sh "${{ matrix.name }}" "${{ matrix.repo }}" "${{ matrix.sha }}" "${{ matrix.dir }}" "${{ matrix.make }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: success()
         with:
           name: core-windows-${{ matrix.name }}
@@ -193,8 +198,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           path: out
           merge-multiple: true
