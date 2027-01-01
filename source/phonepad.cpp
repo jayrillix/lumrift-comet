@@ -9,8 +9,10 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
+#include <chrono>
 #if !defined(_WIN32)
 #include <pthread.h>
 #endif
@@ -326,6 +328,9 @@ void handle(int fd) {
         sendAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: " +
                         std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
     } else {
+        // Wrong code (or wrong page): answer slowly, so guessing codes one by one takes far
+        // longer than a game session. Real phones only ever ask for the right address.
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
         sendAll(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
     CLOSESOCK(fd);
@@ -404,8 +409,17 @@ bool start(std::string& url, std::string& err) {
     }
     static const char* A = "abcdefghjkmnpqrstuvwxyz23456789";
     g_code.clear();
-    srand((unsigned)time(nullptr) ^ (unsigned)(uintptr_t)&g_code);
-    for (int i = 0; i < 6; i++) g_code += A[rand() % 31];
+    // A proper random code, not one guessed from the clock: the Switch's own random source
+    // there, the system's on a PC. Eight characters, picked without favouring any letter.
+    for (int i = 0; i < 8; i++) {
+#if !defined(COMET_PC)
+        unsigned r = (unsigned)(randomGet64() % 31);
+#else
+        static std::random_device rd;
+        unsigned r = std::uniform_int_distribution<unsigned>(0, 30)(rd);
+#endif
+        g_code += A[r];
+    }
     url = started = "http://" + ip + ":" + std::to_string(PORT) + "/" + g_code;
     g_run = true;
 #if !defined(_WIN32)

@@ -89,8 +89,19 @@ static bool exists(const std::string& p) {
     return stat(p.c_str(), &st) == 0;
 }
 
+// The plain file name from a path inside a zip, on every system. "" when nothing is left.
+static std::string safeFileName(const std::string& p) {
+    size_t s = p.find_last_of("/\\");
+    std::string b = s == std::string::npos ? p : p.substr(s + 1);
+    while (!b.empty() && (b.back() == '.' || b.back() == ' ')) b.pop_back();
+    if (b.empty() || b == "." || b == "..") return "";
+    for (char& c : b)
+        if (c == ':' || (unsigned char)c < 0x20) c = '_';
+    return b;
+}
+
 static std::string baseName(const std::string& p) {
-    size_t s = p.find_last_of('/');
+    size_t s = p.find_last_of("/\\");
     std::string b = s == std::string::npos ? p : p.substr(s + 1);
     size_t d = b.find_last_of('.');
     return d == std::string::npos ? b : b.substr(0, d);
@@ -3499,7 +3510,9 @@ static std::string loadGame(const std::string& path) {
             g_gameExt = extOf(name);
             P.gameData.swap(inner);
             if (P.sys.need_fullpath) {  // the core wants a real file: unpack next to our data
-                std::string tmp = std::string(ROOT) + "/tmp/" + name.substr(name.find_last_of('/') + 1);
+                std::string leaf = safeFileName(name);
+                if (leaf.empty()) return "Can't unpack the zip file";
+                std::string tmp = std::string(ROOT) + "/tmp/" + leaf;
                 mkdirs(std::string(ROOT) + "/tmp");
                 if (!writeFile(tmp, P.gameData.data(), P.gameData.size())) return "Can't unpack the zip file";
                 P.gameData.clear();
