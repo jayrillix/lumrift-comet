@@ -227,6 +227,9 @@ void websocket(int fd) {
     sendAll(fd, frame);
     std::vector<uint8_t> buf;
     uint8_t tmp[512];
+    // The page sends its buttons every second. Gone quiet (out of Wi-Fi range, screen off), its buttons are let go
+    // after three seconds, and its player is free for someone else after fifteen. The page joins again by itself.
+    auto heard = std::chrono::steady_clock::now();
     while (g_run) {
         fd_set fds;
         FD_ZERO(&fds);
@@ -234,7 +237,13 @@ void websocket(int fd) {
         struct timeval tv{0, 200000};
         int r = select(fd + 1, &fds, nullptr, nullptr, &tv);
         if (r < 0) break;
-        if (r == 0) continue;
+        if (r == 0) {
+            auto quiet = std::chrono::steady_clock::now() - heard;
+            if (quiet > std::chrono::seconds(15)) break;
+            if (quiet > std::chrono::seconds(3)) { std::lock_guard<std::mutex> l(g_mu); g_held[player] = 0; }
+            continue;
+        }
+        heard = std::chrono::steady_clock::now();
         int n = (int)recv(fd, (char*)tmp, sizeof tmp, 0);
         if (n <= 0) break;
         buf.insert(buf.end(), tmp, tmp + n);
@@ -251,7 +260,7 @@ void websocket(int fd) {
             for (uint64_t i = 0; i < len; i++) msg += (char)(buf[hdr + 4 + i] ^ mask[i % 4]);
             buf.erase(buf.begin(), buf.begin() + (long)(hdr + 4 + len));
             if (op == 8) { closed = true; break; }
-            if (op == 9) { std::string pong = std::string("\x8a") + (char)msg.size() + msg; sendAll(fd, pong); continue; }
+            if (op == 9 && msg.size() < 126) { std::string pong = std::string("\x8a") + (char)msg.size() + msg; sendAll(fd, pong); continue; }
             if (op == 1 && msg.size() > 2 && msg[0] == 'p') {
                 unsigned m = (unsigned)strtoul(msg.c_str() + 2, nullptr, 10);
                 std::lock_guard<std::mutex> l(g_mu);

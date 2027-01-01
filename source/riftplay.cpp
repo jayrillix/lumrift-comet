@@ -594,6 +594,8 @@ bool sameDevice(const std::string& a, const std::string& b) {
     return ka == std::string::npos || kb == std::string::npos || a.compare(ka, std::string::npos, b, kb, std::string::npos) == 0;
 }
 
+const uint32_t STATE_MOST = 256u << 20;  // no emulator's state is near this; a bigger one is a mistake
+
 void handle(const std::string& m, bool direct) {
     if (m.empty()) return;
     const uint8_t* p = (const uint8_t*)m.data();
@@ -650,7 +652,7 @@ void handle(const std::string& m, bool direct) {
             if (!parseAddr(one, a)) continue;
             bool known = false;
             for (auto& b : g_theirAddrs) known |= sameAddr(a, b);
-            if (!known) g_theirAddrs.push_back(a);
+            if (!known && g_theirAddrs.size() < 16) g_theirAddrs.push_back(a);
         }
         if (!g_direct && !g_punchStart) g_punchStart = nowMs();
         break;
@@ -664,14 +666,14 @@ void handle(const std::string& m, bool direct) {
     case 'Q':
         if (m.size() >= 5) {
             int r = (int)(nowMs() - get32(p + 1));
-            g_rtt = g_rtt ? (g_rtt * 3 + r) / 4 : r;
+            if (r >= 0 && r < 60000) g_rtt = g_rtt ? (g_rtt * 3 + r) / 4 : r;
         }
         break;
     case 'A':
         if (g_host) g_stateWanted = true, g_stateSent = false;
         break;
     case 'Z':
-        if (!g_host && m.size() >= 10) {
+        if (!g_host && m.size() >= 10 && get32(p + 2) <= STATE_MOST && get32(p + 6) <= STATE_MOST) {
             if ((uint8_t)m[1] != g_epoch || g_playing) {  // the host sends its game again: back in sync
                 g_epoch = (uint8_t)m[1];
                 g_playing = false;
@@ -735,6 +737,7 @@ void readUdp() {
             size_t at = 20;
             while (at + 4 <= (size_t)n) {
                 int type = buf[at] << 8 | buf[at + 1], alen = buf[at + 2] << 8 | buf[at + 3];
+                if (at + 4 + (size_t)alen > (size_t)n) break;
                 const uint8_t* v = buf + at + 4;
                 if ((type == 0x0020 || type == 0x0001) && alen >= 8 && v[1] == 1) {
                     uint16_t port = (uint16_t)(v[2] << 8 | v[3]);
